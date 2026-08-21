@@ -1,0 +1,21 @@
+# Dependencies and local package caches
+node_modules/
+.npm-cache/
+frontend/node_modules/
+
+# Wrangler and local development state
+.wrangler/
+.dev.vars
+.env
+.env.*
+!.env.example
+
+# Build output and runtime logs
+frontend/dist/
+*.log
+
+# Editor and OS metadata
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

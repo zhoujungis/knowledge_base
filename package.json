@@ -1,0 +1,23 @@
+{
+  "name": "shuge-cloudflare",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy --env production",
+    "db:migrate": "wrangler d1 migrations apply shuge",
+    "db:migrate:prod": "wrangler d1 migrations apply shuge --env production",
+    "db:seed": "curl -s -X POST http://localhost:8787/api/admin/init-demo",
+    "build:front": "cd frontend && npm run build"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2",
+    "hono": "^4.6.14",
+    "mammoth": "^1.8.0",
+    "pdf-parse": "^1.1.1"
+  },
+  "devDependencies": {
+    "wrangler": "^4.124.0"
+  }
+}
