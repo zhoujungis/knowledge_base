@@ -1,7 +1,14 @@
 // D1 异步数据访问层（对应本地 node:sqlite 的异步等价物）
 // 用法：const db = wrap(c.env.DB)
 
+let fkEnsured = false;
 export function wrap(d1) {
+  // D1 默认关闭外键，首次使用时开启
+  if (!fkEnsured) {
+    fkEnsured = true;
+    d1.prepare('PRAGMA foreign_keys=ON').run().catch(() => {});
+    d1.prepare('PRAGMA journal_mode=WAL').run().catch(() => {});
+  }
   return {
     async run(sql, ...params) {
       const r = await d1.prepare(sql).bind(...params).run();

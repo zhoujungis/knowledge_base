@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { BookOpenText, Boxes, Clock, Database, FileText, MessageCircle, Plus, Trash2, Users } from 'lucide-react';
+import { BookOpenText, Boxes, Clock, Database, FileText, MessageCircle, Plus, Users } from 'lucide-react';
 import { api, fmtBytes, fmtNum, timeAgo } from '../lib/api.jsx';
 import { Badge, Button, Card, Empty, Field, inputCls, Modal, Spinner, useToast } from '../lib/ui.jsx';
 
@@ -8,12 +8,12 @@ const ICONS = ['📚', '⚔️', '🧑‍💻', '🎮', '🔒', '🏛️', '🧪
 const COLORS = ['#b02a1f', '#2f6d5e', '#a97e2f', '#4a5a78', '#7a4a68', '#3a6b35'];
 
 export default function Knowledge() {
-  const toast = useToast();
   const nav = useNavigate();
   const [kbs, setKbs] = useState(null);
+  const [error, setError] = useState('');
   const [showCreate, setShowCreate] = useState(false);
 
-  const load = () => api('/kb').then(d => setKbs(d.list)).catch(() => setKbs([]));
+  const load = () => { setError(''); return api('/kb').then(d => setKbs(d.list)).catch(e => { setKbs([]); setError(e.message || '知识库加载失败'); }); };
   useEffect(() => { load(); }, []);
 
   if (!kbs) return <div className="h-full flex items-center justify-center"><Spinner /></div>;
@@ -30,7 +30,9 @@ export default function Knowledge() {
           <Button icon={Plus} onClick={() => setShowCreate(true)}>新建知识库</Button>
         </div>
 
-        {!kbs.length ? (
+        {error ? (
+          <Card className="mt-8 text-center"><div className="text-sm text-cinnabar mb-3">{error}</div><Button variant="outline" onClick={load}>重试</Button></Card>
+        ) : !kbs.length ? (
           <Card className="mt-8">
             <Empty icon={BookOpenText} title="书架空空如也" desc="创建第一个知识库，把 PDF、网页、笔记统统收进来" action={<Button icon={Plus} onClick={() => setShowCreate(true)}>新建知识库</Button>} />
           </Card>
@@ -100,12 +102,12 @@ export function CreateModal({ open, onClose, onCreated }) {
         <Field label="描述"><textarea className={`${inputCls} resize-none`} rows={2} placeholder="这个知识库存放什么？" value={form.description} onChange={e => setForm(f => ({ ...f, description: e.target.value }))} /></Field>
         <Field label="图标">
           <div className="flex flex-wrap gap-1.5">
-            {ICONS.map(ic => <button key={ic} onClick={() => setForm(f => ({ ...f, icon: ic }))} className={`w-9 h-9 rounded-lg border text-lg transition-all ${form.icon === ic ? 'border-cinnabar bg-cinnabar/10 scale-110' : 'border-line hover:border-ink-faint'}`}>{ic}</button>)}
+            {ICONS.map(ic => <button type="button" aria-label={`选择图标 ${ic}`} key={ic} onClick={() => setForm(f => ({ ...f, icon: ic }))} className={`w-9 h-9 rounded-lg border text-lg transition-all ${form.icon === ic ? 'border-cinnabar bg-cinnabar/10 scale-110' : 'border-line hover:border-ink-faint'}`}>{ic}</button>)}
           </div>
         </Field>
         <Field label="主题色">
           <div className="flex gap-2">
-            {COLORS.map(c => <button key={c} onClick={() => setForm(f => ({ ...f, color: c }))} className={`w-7 h-7 rounded-full transition-transform ${form.color === c ? 'scale-110 ring-2 ring-offset-2 ring-ink/40' : ''}`} style={{ background: c }} />)}
+            {COLORS.map(c => <button type="button" aria-label={`选择主题色 ${c}`} key={c} onClick={() => setForm(f => ({ ...f, color: c }))} className={`w-7 h-7 rounded-full transition-transform ${form.color === c ? 'scale-110 ring-2 ring-offset-2 ring-ink/40' : ''}`} style={{ background: c }} />)}
           </div>
         </Field>
         <Field label="标签" hint="逗号分隔"><input className={inputCls} placeholder="历史, 三国志" value={form.tags} onChange={e => setForm(f => ({ ...f, tags: e.target.value }))} /></Field>

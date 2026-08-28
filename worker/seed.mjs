@@ -1,5 +1,5 @@
-// 种子数据（Cloudflare 版）：admin / demo 用户、演示知识库与文档、内置模型
-// 通过 POST /api/admin/init-demo 触发；文件写入 R2，任务投递 Queue。
+// 种子数据（Cloudflare Pages 版）：admin / demo 用户、演示知识库与文档、内置模型
+// 通过 bootstrap token 初始化；文件写入 R2，任务由 waitUntil 执行。
 import { uid, now, hashPassword } from './util.mjs';
 import { enqueueDoc } from './routes/docs.mjs';
 
@@ -151,20 +151,25 @@ Steam 愿望单是发行生命线。经验数据：上线首周销量约为愿�
 
 中文市场对独立游戏越来越重要，简体中文本地化的性价比通常仅次于英文。注意：机翻直接上架会招致差评，至少要做人工校对的关键文本（UI、教程、剧情开头）。`;
 
-export async function initDemo(env, db) {
+export async function initDemo(env, db, executionContext = null) {
   if (await db.one('SELECT id FROM users LIMIT 1')) return { ok: false, message: '已存在用户，跳过初始化（如需重置请先清空 D1）' };
+
+  const production = env?.ENV === 'production';
+  const adminPassword = env?.BOOTSTRAP_ADMIN_PASSWORD || (production ? '' : 'admin12345');
+  const demoPassword = env?.BOOTSTRAP_DEMO_PASSWORD || (production ? '' : 'demo12345');
+  if (!adminPassword || !demoPassword) throw new Error('生产初始化必须配置 BOOTSTRAP_ADMIN_PASSWORD 和 BOOTSTRAP_DEMO_PASSWORD');
 
   const t = now();
   // ---------- 用户 ----------
   const adminId = uid('u_'), demoId = uid('u_');
-  await db.insert('users', { id: adminId, email: 'admin@shuge.dev', password_hash: await hashPassword('admin12345'), role: 'admin', status: 'active', email_verified: 1, created_at: t, last_login_at: t });
+  await db.insert('users', { id: adminId, email: 'admin@shuge.dev', password_hash: await hashPassword(adminPassword), role: 'admin', status: 'active', email_verified: 1, created_at: t, last_login_at: t });
   await db.insert('user_profiles', { user_id: adminId, name: '管理员', avatar: '', title: '系统管理员', bio: '書閣平台管理员账号', company: 'ShuGe', updated_at: t });
-  await db.insert('users', { id: demoId, email: 'demo@shuge.dev', password_hash: await hashPassword('demo12345'), role: 'user', status: 'active', email_verified: 1, created_at: t, last_login_at: t });
+  await db.insert('users', { id: demoId, email: 'demo@shuge.dev', password_hash: await hashPassword(demoPassword), role: 'user', status: 'active', email_verified: 1, created_at: t, last_login_at: t });
   await db.insert('user_profiles', { user_id: demoId, name: '演示用户', avatar: '', title: '知识管理爱好者', bio: '这是一个演示账号，预置了三国、编程、游戏开发三个知识库。', company: '', updated_at: t });
 
-  // ---------- AI 模型（Workers AI 默认 + 外部示例） ----------
-  await db.insert('ai_models', { id: uid('mdl'), name: 'Workers AI · Llama 3.1 8B', provider: 'workers-ai', kind: 'chat', model_name: '@cf/meta/llama-3.1-8b-instruct', base_url: '', api_key_enc: '', temperature: 0.7, max_tokens: 2048, top_k: 5, chunk_size: 400, chunk_overlap: 60, input_price: 0, output_price: 0, is_active: 1, is_default: 1, created_at: t });
-  await db.insert('ai_models', { id: uid('mdl'), name: 'Workers AI · BGE-M3 嵌入', provider: 'workers-ai', kind: 'embedding', model_name: '@cf/baai/bge-m3', base_url: '', api_key_enc: '', temperature: 0, max_tokens: 0, top_k: 5, chunk_size: 400, chunk_overlap: 60, input_price: 0, output_price: 0, is_active: 1, is_default: 1, created_at: t });
+  // ---------- 外部模型示例与本地回退 ----------
+  await db.insert('ai_models', { id: uid('mdl'), name: '本地回退（无需配置）', provider: 'demo', kind: 'chat', model_name: 'local-extractive', base_url: '', api_key_enc: '', temperature: 0.7, max_tokens: 2048, top_k: 5, chunk_size: 400, chunk_overlap: 60, input_price: 0, output_price: 0, is_active: 1, is_default: 1, created_at: t });
+  await db.insert('ai_models', { id: uid('mdl'), name: '本地哈希嵌入', provider: 'demo', kind: 'embedding', model_name: 'local-hash-1024', base_url: '', api_key_enc: '', temperature: 0, max_tokens: 0, top_k: 5, chunk_size: 400, chunk_overlap: 60, input_price: 0, output_price: 0, is_active: 1, is_default: 1, created_at: t });
   await db.insert('ai_models', { id: uid('mdl'), name: 'GPT-5.x（示例，未配置）', provider: 'openai', kind: 'chat', model_name: 'gpt-4o-mini', base_url: 'https://api.openai.com/v1', api_key_enc: '', temperature: 0.7, max_tokens: 2048, top_k: 6, chunk_size: 500, chunk_overlap: 80, input_price: 0.15, output_price: 0.6, is_active: 0, is_default: 0, created_at: t });
 
   // ---------- 知识库 ----------
@@ -185,7 +190,7 @@ export async function initDemo(env, db) {
     }
   }
 
-  // ---------- 文档（写入 R2 + 投递 Queue） ----------
+  // ---------- 文档（写入 R2 + waitUntil 异步处理） ----------
   const wudi = `三国志·魏书·武帝纪（节选）\n\n太祖武皇帝，沛国谯人也，姓曹，讳操，字孟德，汉相国参之后。\n\n建安元年，太祖迎天子都许。五年，公与袁绍相拒于官渡。绍遣淳于琼等将兵万余人北迎运车，公用荀攸计，遣徐晃、史涣邀击，走之。公与绍相拒连月，虽比战斩将，然众少粮尽，士卒疲乏。公谓运者曰："却十五日，为汝破绍，不复劳汝矣。"冬十月，绍遣车运谷，使淳于琼等五人将兵万余人送之，宿绍营北四十里。绍谋臣许攸贪财，绍不能足，来奔，因说公击琼等。公乃留曹洪守壁，自将步骑五千人夜往击之，尽斩琼等，绍军大溃，尽坑之。公收绍宝物，得图书金帛，尽以赐将士。\n\n十二年，公东征刘备，破之，生禽其将夏侯博。十四年，公军谯，作轻舟，治水军。十六年，西征马超、韩遂，用贾诩离间之计，大破之于渭南。\n\n建安二十五年正月，太祖崩于洛阳，年六十六。`;
   const docs = [
     { kb: kbSanguo, user: demoId, name: '三国时代全史.md', type: 'md', content: SANGUO_MD },
@@ -203,7 +208,7 @@ export async function initDemo(env, db) {
       status: 'queued', error: '', meta: '{}', created_at: t, updated_at: t,
     });
     await db.insert('document_versions', { id: uid('dv'), document_id: id, version: 1, storage_key: storageKey, note: '初始上传', user_id: d.user, created_at: t });
-    await enqueueDoc(env, db, id);
+    await enqueueDoc(env, db, id, false, executionContext);
   }
-  return { ok: true, message: '演示数据初始化完成：admin@shuge.dev / admin12345，demo@shuge.dev / demo12345。文档已进入处理队列。' };
+  return { ok: true, message: production ? '演示数据初始化完成。管理员密码使用部署时配置的 Secret；文档已进入处理队列。' : '演示数据初始化完成：admin@shuge.dev / admin12345，demo@shuge.dev / demo12345。文档已进入处理队列。' };
 }

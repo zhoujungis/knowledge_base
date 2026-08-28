@@ -28,11 +28,17 @@ function splitParagraph(text, maxChars) {
 
 /**
  * @param text 全文（可含 \u000c{n} 页标记）
- * @param opts { chunkSize, chunkOverlap }
+ * @param opts { chunkSize, chunkOverlap } 单位已改为 token（向后兼容字符），自动按 token 预算切分
  */
 export function smartChunk(text, opts = {}) {
-  const target = Math.max(120, opts.chunkSize || 400);
-  const overlap = Math.max(0, Math.min(opts.chunkOverlap ?? 60, Math.floor(target / 2)));
+  const rawSize = opts.chunkSize || 400;
+  // 兼容旧配置（400 字符 ≈ 280 token），新配置按 token
+  const targetTokens = rawSize > 100 ? Math.round(rawSize * 0.75) : Math.max(80, rawSize);
+  const targetChars = Math.round(targetTokens * 1.6);
+  const rawOverlap = opts.chunkOverlap ?? 60;
+  const overlapTokens = rawOverlap > 30 ? Math.round(rawOverlap * 0.75) : Math.max(0, rawOverlap);
+  const target = Math.max(120, targetChars);
+  const overlap = Math.max(0, Math.min(Math.round(overlapTokens * 1.6), Math.floor(target / 2)));
   const chunks = [];
   let page = 0, chapter = '', section = '', subsection = '';
   let docTitle = '';
@@ -71,16 +77,22 @@ export function smartChunk(text, opts = {}) {
 
     // 标题自身也作为一个（短）chunk，便于命中章节概要
     if (block.title) {
-      const intro = paragraphs[0] ? `${block.title}\n\n${paragraphs[0]}` : block.title;
       chunks.push(makeChunk(block.title.slice(0, 300), { titlePath, page: block.page, chapter, section, subsection, paragraph: 0 }));
     }
 
-    // 段落 → chunk（贪心合并 + 重叠）
+    // 段落 → chunk（贪心合并 + token 重叠，句边界对齐）
     let buffer = '', paraNo = 0, startPara = 1;
     const flush = (final = false) => {
       if (!buffer.trim()) return;
       chunks.push(makeChunk(buffer.trim(), { titlePath, page: block.page, chapter, section, subsection, paragraph: startPara }));
-      buffer = final ? '' : buffer.slice(-overlap);
+      if (final) buffer = '';
+      else {
+        // 按句边界取重叠，避免切断语义
+        const sents = splitSentences(buffer);
+        let tail = '';
+        for (let i = sents.length - 1; i >= 0 && tail.length < overlap; i--) tail = sents[i] + (tail ? ' ' + tail : '');
+        buffer = tail.slice(-overlap);
+      }
       startPara = paraNo + 1;
     };
     for (const paraRaw of paragraphs) {

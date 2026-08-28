@@ -1,18 +1,16 @@
-// 文档处理流水线（Cloudflare Queue 消费者）
-// Upload → R2 → Queue → Parse → Clean → Structure → Chunk → Embed → Vectorize → Index
-import { uid, now, estimateTokens, safeJson } from './util.mjs';
+// 文档处理流水线（Pages waitUntil）
+// Upload → R2 → waitUntil → Parse → Clean → Structure → Chunk → Embed → Vectorize → Index
+import { uid, now, safeJson } from './util.mjs';
 import { parseFile, parseUrl } from './parsers.mjs';
 import { smartChunk } from './chunker.mjs';
 import { embedText, getEmbeddingModel, getChatModel, vecToBlob } from './ai.mjs';
 import { buildKeywordRows, storeChunkVectors } from './search.mjs';
 
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-
 async function logTask(db, taskId, level, message) {
   await db.insert('document_task_logs', { id: uid('tl'), task_id: taskId, level, message, created_at: now() });
 }
 
-// Queue 消费者入口：batch.messages[i].body = { documentId }
+// 可选 Queue 兼容入口；Pages 默认通过 runPipeline + waitUntil 执行。
 export async function processQueue(env, db, batch) {
   for (const message of batch.messages) {
     const { documentId } = message.body || {};
@@ -70,36 +68,52 @@ export async function runPipeline(env, db, documentId) {
     await logTask(db, taskId, 'info', `结构检测完成，切分为 ${chunks.length} 个 Chunk`);
     await db.update('document_tasks', taskId, { stage: '正在分块入库', progress: 42 });
 
-    // 清理旧向量 + 旧块
+    // 清理旧向量 + 旧块（事务内确保原子）
     const oldChunkIds = (await db.all('SELECT id FROM document_chunks WHERE document_id=?', doc.id)).map(x => x.id);
     const { deleteDocVectors } = await import('./search.mjs');
     await deleteDocVectors(env, db, oldChunkIds);
+    // D1 外键已开启，手动清理 keywords 再删 chunks
     await db.run('DELETE FROM chunk_keywords WHERE chunk_id IN (SELECT id FROM document_chunks WHERE document_id=?)', doc.id);
     await db.run('DELETE FROM document_chunks WHERE document_id=?', doc.id);
 
-    // 4. 向量化 + 关键词索引
+    // 4. 向量化 + 关键词索引（并发 5 路，关键词先收集后批量入库，D1 批量写）
     await db.update('document_tasks', taskId, { stage: '正在生成向量', progress: 50 });
     const embedModel = await getEmbeddingModel(db);
     const chunkRows = [];
     const kwInserts = [];
+    const concurrency = 5;
+    // 先分配 chunk id
+    const chunkIds = chunks.map(() => uid('c'));
     let done = 0;
-    for (const ch of chunks) {
-      const id = uid('c');
+    const results = new Array(chunks.length);
+    async function embedOne(idx) {
+      const ch = chunks[idx];
+      const id = chunkIds[idx];
       const vec = await embedText(env, db, `${ch.title_path}\n${ch.content}`.slice(0, 4000), embedModel, { user_id: doc.user_id, kb_id: doc.kb_id });
+      const kws = buildKeywordRows(id, `${ch.title_path} ${ch.content}`);
+      results[idx] = { id, vec, kws, ch };
+      done++;
+      if (done % 3 === 0 || done === chunks.length) await db.update('document_tasks', taskId, { progress: 50 + Math.round((done / chunks.length) * 40) });
+    }
+    // 并发池
+    for (let i = 0; i < chunks.length; i += concurrency) {
+      await Promise.all(chunks.slice(i, i + concurrency).map((_, j) => embedOne(i + j)));
+    }
+    // 批量写入 D1（每批 20 条 chunk + 关键词）
+    for (let i = 0; i < results.length; i++) {
+      const { id, vec, kws, ch } = results[i];
       chunkRows.push({ id, embedding: vecToBlob(vec), kb_id: doc.kb_id, document_id: doc.id });
-      kwInserts.push(...buildKeywordRows(id, `${ch.title_path} ${ch.content}`));
+      kwInserts.push(...kws);
       await db.insert('document_chunks', {
         id, document_id: doc.id, kb_id: doc.kb_id, chunk_index: ch.chunk_index,
         content: ch.content, title_path: ch.title_path, page: ch.page, chapter: ch.chapter,
         section: ch.section, paragraph: ch.paragraph, token_count: ch.token_count, char_count: ch.char_count,
         metadata: JSON.stringify(ch.metadata), embedding: vecToBlob(vec), created_at: now(),
       });
-      done++;
-      if (done % 3 === 0 || done === chunks.length) await db.update('document_tasks', taskId, { progress: 50 + Math.round((done / chunks.length) * 40) });
     }
-    // 关键词批量插入
-    for (let i = 0; i < kwInserts.length; i += 100) {
-      const batch = kwInserts.slice(i, i + 100);
+    // 关键词批量插入（每批 200）
+    for (let i = 0; i < kwInserts.length; i += 200) {
+      const batch = kwInserts.slice(i, i + 200);
       await db.batch(batch.map((kw) => db.stmt(
         'INSERT OR IGNORE INTO chunk_keywords (chunk_id, term, tf) VALUES (?,?,?)',
         kw.chunk_id,

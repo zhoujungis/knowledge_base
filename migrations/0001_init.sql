@@ -122,7 +122,7 @@ CREATE TABLE IF NOT EXISTS message_sources (
 );
 CREATE INDEX IF NOT EXISTS idx_src_msg ON message_sources(message_id);
 CREATE TABLE IF NOT EXISTS ai_models (
-  id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL DEFAULT 'workers-ai',
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL DEFAULT 'demo',
   kind TEXT NOT NULL DEFAULT 'chat', model_name TEXT NOT NULL,
   base_url TEXT NOT NULL DEFAULT '', api_key_enc TEXT NOT NULL DEFAULT '',
   temperature REAL NOT NULL DEFAULT 0.7, max_tokens INTEGER NOT NULL DEFAULT 2048,

@@ -1,9 +1,9 @@
 // 可复用对话面板：会话列表 + SSE 流式消息 + 引用来源 + 重新生成/复制
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowUp, BookOpenText, Check, ChevronDown, Copy, FileText, Loader2, MessagesSquare, Pencil, Plus, RefreshCw, Search, SlidersHorizontal, Sparkles, Square, Trash2, TriangleAlert } from 'lucide-react';
+import { ArrowUp, BookOpenText, Check, Copy, FileText, Loader2, MessagesSquare, Pencil, Plus, RefreshCw, Search, SlidersHorizontal, Sparkles, Square, Trash2, TriangleAlert } from 'lucide-react';
 import { api, streamPost, fmtDate } from '../lib/api.jsx';
-import { useToast, Button, Empty, StatusBadge } from '../lib/ui.jsx';
+import { useToast, Button } from '../lib/ui.jsx';
 import Markdown from '../lib/Markdown.jsx';
 
 const MODES = { rag: '知识库模式', plain: '普通模式', hybrid: '混合模式' };
@@ -23,41 +23,52 @@ export default function ChatPanel({ kb = null, docScope = null, className = '', 
   const [streaming, setStreaming] = useState(false);
   const [phase, setPhase] = useState(''); // searching | generating
   const [warning, setWarning] = useState('');
+  const [loadError, setLoadError] = useState('');
   const [menuFor, setMenuFor] = useState(null);
-  const abortRef = useRef(false);
+  const abortCtrlRef = useRef(null);
   const bottomRef = useRef(null);
+  const convRequestRef = useRef(0);
+  const convListRequestRef = useRef(0);
 
   const loadModels = useCallback(async () => {
     try {
       const cfg = await api('/manage/config');
       setModels(cfg.chat_models);
       setModelId(cfg.chat_models[0]?.id || '');
-    } catch { /* ignore */ }
+    } catch (e) { setLoadError(e.message || '模型配置加载失败'); }
   }, []);
 
   const loadConvs = useCallback(async (selectFirst = true) => {
+    const requestId = ++convListRequestRef.current;
     setLoadingConvs(true);
     try {
       const data = await api(`/chat/conversations?kb_id=${kbId || 'none'}`);
+      if (requestId !== convListRequestRef.current) return;
       setConvs(data.list);
-      if (selectFirst && data.list.length && !convId) setConvId(data.list[0].id);
-    } catch { /* ignore */ }
-    setLoadingConvs(false);
-  }, [kbId, convId]);
+      if (selectFirst && data.list.length) {
+        // 避免依赖 convId 导致无限循环，仅当当前无选中时选首个
+        setConvId(prev => prev || data.list[0].id);
+      }
+    } catch (e) { if (requestId === convListRequestRef.current) setLoadError(e.message || '会话加载失败'); }
+    if (requestId === convListRequestRef.current) setLoadingConvs(false);
+  }, [kbId]);
 
   useEffect(() => { loadModels(); }, [loadModels]);
-  useEffect(() => { setConvId(null); loadConvs(); }, [kbId]); // eslint-disable-line
+  useEffect(() => { setConvId(null); loadConvs(); }, [kbId]);
   useEffect(() => { if (initialConvId) setConvId(initialConvId); }, [initialConvId]);
-  useEffect(() => { if (convId) loadConv(convId); else { setConv(null); setMessages([]); } }, [convId]); // eslint-disable-line
-  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages.length, messages[messages.length - 1]?.content]);
-
-  async function loadConv(id) {
-    try {
-      const data = await api(`/chat/conversations/${id}`);
+  useEffect(() => {
+    const requestId = ++convRequestRef.current;
+    if (!convId) { setConv(null); setMessages([]); return undefined; }
+    api(`/chat/conversations/${convId}`).then(data => {
+      if (requestId !== convRequestRef.current) return;
       setConv(data.conversation); setMessages(data.messages); setMode(data.conversation.mode);
       if (data.conversation.model_id) setModelId(data.conversation.model_id);
-    } catch (e) { toast(e.message, 'error'); }
-  }
+    }).catch(e => { if (requestId === convRequestRef.current) toast(e.message, 'error'); });
+    return () => {};
+  }, [convId, toast]);
+  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages.length, messages[messages.length - 1]?.content]);
+  // 清理未完成的流
+  useEffect(() => () => { abortCtrlRef.current?.abort(); }, []);
 
   async function newConv() {
     try {
@@ -80,7 +91,9 @@ export default function ChatPanel({ kb = null, docScope = null, className = '', 
     } else {
       setMessages(m => m.filter(x => x.id !== regenMsgId));
     }
-    setStreaming(true); setWarning(''); setPhase('searching'); abortRef.current = false;
+    setStreaming(true); setWarning(''); setPhase('searching');
+    const ctrl = new AbortController();
+    abortCtrlRef.current = ctrl;
     const asstId = 'tmp-a';
     let sources = [];
     try {
@@ -88,6 +101,7 @@ export default function ChatPanel({ kb = null, docScope = null, className = '', 
         question: userText, regenerate_message_id: regenMsgId || undefined,
         document_id: docScope?.id, model_id: modelId, mode: docScope ? 'rag' : mode,
       }, (ev, data) => {
+        if (ctrl.signal.aborted) return;
         if (ev === 'sources') { sources = data.sources; setPhase('generating'); }
         if (ev === 'warning') setWarning(data.text);
         if (ev === 'message_id') {
@@ -106,12 +120,14 @@ export default function ChatPanel({ kb = null, docScope = null, className = '', 
           loadConvs(false);
         }
         if (ev === 'error') { toast(data.message, 'error'); setMessages(m => m.map(x => x.status === 'streaming' ? { ...x, status: 'error', content: x.content || ('生成失败：' + data.message) } : x)); }
-      });
-    } catch (e) { toast(e.message, 'error'); }
-    setStreaming(false); setPhase('');
+      }, { signal: ctrl.signal });
+    } catch (e) {
+      if (e.name !== 'AbortError') toast(e.message, 'error');
+    }
+    if (!ctrl.signal.aborted) { setStreaming(false); setPhase(''); }
   }
 
-  const stop = () => { abortRef.current = true; setStreaming(false); setPhase(''); setMessages(m => m.map(x => x.status === 'streaming' ? { ...x, status: 'done' } : x)); };
+  const stop = () => { abortCtrlRef.current?.abort(); setStreaming(false); setPhase(''); setMessages(m => m.map(x => x.status === 'streaming' ? { ...x, status: 'done' } : x)); };
 
   async function act(id, action) {
     setMenuFor(null);
@@ -128,27 +144,28 @@ export default function ChatPanel({ kb = null, docScope = null, className = '', 
   return (
     <div className={`flex h-full min-h-0 rounded-xl border border-line overflow-hidden bg-paper-card ${className}`}>
       {/* 会话列表 */}
-      <div className="w-[218px] shrink-0 border-r border-line bg-paper-deep/40 flex flex-col">
+      <div className="w-[218px] max-md:w-[176px] shrink-0 border-r border-line bg-paper-deep/40 flex flex-col">
         <div className="p-2.5 border-b border-line">
           <Button size="sm" className="w-full" icon={Plus} onClick={newConv}>新对话</Button>
         </div>
         <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
+          {loadError && <div className="p-3 text-xs text-cinnabar" role="alert">{loadError}<button className="block mt-2 underline" onClick={() => { setLoadError(''); loadConvs(); loadModels(); }}>重试</button></div>}
           {loadingConvs && <div className="text-xs text-ink-faint p-3">加载中…</div>}
           {!loadingConvs && !convs.length && (
             <div className="text-center text-xs text-ink-faint pt-10 px-3 leading-relaxed">还没有对话<br />点击上方「新对话」开始</div>
           )}
           {convs.map(c => (
-            <div key={c.id} className={`group relative rounded-lg cursor-pointer px-2.5 py-2 transition-colors ${convId === c.id ? 'bg-paper-card border border-line shadow-sm' : 'hover:bg-paper-card/70 border border-transparent'}`} onClick={() => setConvId(c.id)}>
+            <div key={c.id} role="button" tabIndex={0} aria-label={`打开会话：${c.title}`} aria-current={convId === c.id ? 'true' : undefined} className={`group relative rounded-lg cursor-pointer px-2.5 py-2 transition-colors ${convId === c.id ? 'bg-paper-card border border-line shadow-sm' : 'hover:bg-paper-card/70 border border-transparent'}`} onClick={() => setConvId(c.id)} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setConvId(c.id); } }}>
               <div className="text-[13px] font-medium truncate pr-5">{c.pinned ? '📌 ' : ''}{c.title}</div>
               <div className="text-[10.5px] text-ink-faint mt-0.5 flex items-center gap-1.5">
                 <span>{MODES[c.mode] || c.mode}</span><span>·</span><span>{fmtDate(c.updated_at)}</span>
               </div>
-              <button className="absolute right-1.5 top-1.5 opacity-0 group-hover:opacity-100 text-ink-faint hover:text-ink" onClick={(e) => { e.stopPropagation(); setMenuFor(menuFor === c.id ? null : c.id); }}><SlidersHorizontal size={12} /></button>
+              <button aria-label={`打开“${c.title}”操作菜单`} title="会话操作" className="absolute right-1.5 top-1.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 text-ink-faint hover:text-ink" onClick={(e) => { e.stopPropagation(); setMenuFor(menuFor === c.id ? null : c.id); }}><SlidersHorizontal size={12} /></button>
               {menuFor === c.id && (
-                <div className="absolute right-1 top-7 z-20 bg-paper-card border border-line rounded-md shadow-lg py-1 fade-up w-24" onClick={e => e.stopPropagation()}>
-                  <button className="w-full text-left px-2.5 py-1.5 text-xs hover:bg-paper-deep flex items-center gap-1.5" onClick={() => act(c.id, 'rename')}><Pencil size={11} />重命名</button>
-                  <button className="w-full text-left px-2.5 py-1.5 text-xs hover:bg-paper-deep flex items-center gap-1.5" onClick={() => act(c.id, 'pin')}><MessagesSquare size={11} />{c.pinned ? '取消置顶' : '置顶'}</button>
-                  <button className="w-full text-left px-2.5 py-1.5 text-xs hover:bg-paper-deep flex items-center gap-1.5 text-cinnabar" onClick={() => act(c.id, 'delete')}><Trash2 size={11} />删除</button>
+                <div role="menu" aria-label="会话操作" className="absolute right-1 top-7 z-20 bg-paper-card border border-line rounded-md shadow-lg py-1 fade-up w-24" onClick={e => e.stopPropagation()}>
+                  <button type="button" role="menuitem" className="w-full text-left px-2.5 py-1.5 text-xs hover:bg-paper-deep flex items-center gap-1.5" onClick={() => act(c.id, 'rename')}><Pencil size={11} />重命名</button>
+                  <button type="button" role="menuitem" className="w-full text-left px-2.5 py-1.5 text-xs hover:bg-paper-deep flex items-center gap-1.5" onClick={() => act(c.id, 'pin')}><MessagesSquare size={11} />{c.pinned ? '取消置顶' : '置顶'}</button>
+                  <button type="button" role="menuitem" className="w-full text-left px-2.5 py-1.5 text-xs hover:bg-paper-deep flex items-center gap-1.5 text-cinnabar" onClick={() => act(c.id, 'delete')}><Trash2 size={11} />删除</button>
                 </div>
               )}
             </div>
@@ -158,19 +175,19 @@ export default function ChatPanel({ kb = null, docScope = null, className = '', 
 
       {/* 消息区 */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <div className="flex items-center justify-between px-4 py-2.5 border-b border-line bg-paper-card/80">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-2.5 border-b border-line bg-paper-card/80">
           <div className="flex items-center gap-2 min-w-0">
             {docScope ? <><FileText size={14} className="text-cinnabar shrink-0" /><span className="text-[13px] font-medium truncate">只问这个文档：{docScope.name}</span></>
               : kb ? <><span className="text-base">{kb.icon}</span><span className="text-[13px] font-medium truncate">{kb.name}</span></>
               : <><Sparkles size={14} className="text-gold shrink-0" /><span className="text-[13px] font-medium">全局助手</span></>}
             {conv && <span className="text-xs text-ink-faint truncate">/ {conv.title}</span>}
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <select className="text-xs border border-line rounded-md bg-white/70 px-2 py-1.5 max-w-[150px]" value={modelId} onChange={e => setModelId(e.target.value)}>
+          <div className="flex items-center justify-end gap-2 shrink-0 w-full sm:w-auto">
+            <select aria-label="选择对话模型" className="text-xs border border-line rounded-md bg-white/70 px-2 py-1.5 max-w-[130px] sm:max-w-[150px]" value={modelId} onChange={e => setModelId(e.target.value)}>
               {models.map(m => <option key={m.id} value={m.id}>{m.name}{m.configured ? '' : '（演示）'}</option>)}
             </select>
             {!docScope && (
-              <select className="text-xs border border-line rounded-md bg-white/70 px-2 py-1.5" value={mode} onChange={e => { setMode(e.target.value); if (convId) api(`/chat/conversations/${convId}`, { method: 'PUT', body: { mode: e.target.value } }).catch(() => {}); }}>
+              <select aria-label="选择对话模式" className="text-xs border border-line rounded-md bg-white/70 px-2 py-1.5" value={mode} onChange={e => { setMode(e.target.value); if (convId) api(`/chat/conversations/${convId}`, { method: 'PUT', body: { mode: e.target.value } }).catch(() => {}); }}>
                 {Object.entries(MODES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
               </select>
             )}
@@ -212,7 +229,7 @@ export default function ChatPanel({ kb = null, docScope = null, className = '', 
         <div className="border-t border-line p-3 bg-paper-card">
           <div className="max-w-3xl mx-auto">
             <div className="flex items-end gap-2 rounded-xl border border-line bg-white/70 px-3 py-2 focus-within:border-cinnabar/50 transition-colors">
-              <textarea
+            <textarea aria-label="输入问题"
                 rows={2} value={input} placeholder={docScope ? `针对《${docScope.name}》提问…` : '输入问题，Enter 发送 / Shift+Enter 换行'}
                 className="flex-1 bg-transparent resize-none text-sm leading-relaxed outline-none placeholder:text-ink-faint max-h-40"
                 onChange={e => setInput(e.target.value)}

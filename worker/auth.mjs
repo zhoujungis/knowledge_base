@@ -1,6 +1,6 @@
 // 用户系统（Cloudflare 版）：注册/登录/JWT/刷新/改密/忘记密码/邮箱验证/资料/API Keys
 import { Hono } from 'hono';
-import { uid, now, sha256, hashPassword, verifyPassword, signJWT, verifyJWT, authSecret, unauth, bad, forbid, missing, rateLimit } from './util.mjs';
+import { uid, now, sha256, hashPassword, verifyPassword, signJWT, verifyJWT, authSecret, rateLimit } from './util.mjs';
 
 const REFRESH_TTL_MS = 30 * 24 * 3600 * 1000;
 const ACCESS_TTL = 2 * 3600;
@@ -10,15 +10,31 @@ export const app = new Hono();
 // ---------- 中间件 ----------
 export async function authMiddleware(c) {
   const h = c.req.header('authorization') || '';
-  const token = h.startsWith('Bearer ') ? h.slice(7) : c.req.query('token');
-  if (!token) return null;
-  const payload = await verifyJWT(token, authSecret(c.env));
-  if (!payload) return null;
+  const apiKey = c.req.header('x-api-key') || (h.startsWith('Bearer sg_') ? h.slice(7) : '');
   const db = c.get('db');
+  if (apiKey?.startsWith('sg_')) {
+    const key = await db.one('SELECT k.user_id, k.scopes, u.* FROM api_keys k JOIN users u ON u.id=k.user_id WHERE k.key_hash=? AND k.revoked_at IS NULL', await sha256(apiKey));
+    if (!key || key.status !== 'active') return null;
+    await db.run('UPDATE api_keys SET last_used_at=? WHERE key_hash=?', now(), await sha256(apiKey)).catch(() => {});
+    const prof = await db.one('SELECT name, avatar, title, bio, company FROM user_profiles WHERE user_id=?', key.user_id);
+    return { id: key.user_id, email: key.email, role: key.role, name: prof?.name || key.email.split('@')[0], avatar: prof?.avatar || '', title: prof?.title || '', apiKey: true, scopes: key.scopes };
+  }
+  // 仅允许 Authorization 头，防止 token 出现在 URL 日志中
+  const token = h.startsWith('Bearer ') ? h.slice(7) : '';
+  if (!token) return null;
+  let secret;
+  try { secret = authSecret(c.env); } catch { return null; }
+  const payload = await verifyJWT(token, secret);
+  if (!payload) return null;
+  if (payload.ver && payload.ver !== String(c.env.JWT_VERSION || '1')) return null;
+  if (payload.sid) {
+    const session = await db.one('SELECT id FROM sessions WHERE id=? AND user_id=? AND revoked_at IS NULL AND expires_at > ?', payload.sid, payload.sub, now());
+    if (!session) return null;
+  }
   const user = await db.one('SELECT * FROM users WHERE id=?', payload.sub);
   if (!user || user.status !== 'active') return null;
   const prof = await db.one('SELECT name, avatar, title, bio, company FROM user_profiles WHERE user_id=?', user.id);
-  return { id: user.id, email: user.email, role: user.role, name: prof?.name || user.email.split('@')[0], avatar: prof?.avatar || '', title: prof?.title || '' };
+  return { id: user.id, email: user.email, role: user.role, name: prof?.name || user.email.split('@')[0], avatar: prof?.avatar || '', title: prof?.title || '', sessionId: payload.sid || '' };
 }
 
 function publicUser(user, prof) {
@@ -26,16 +42,26 @@ function publicUser(user, prof) {
 }
 
 async function issueTokens(env, db, user, device = '', ip = '') {
-  const access = await signJWT({ sub: user.id, role: user.role, email: user.email }, authSecret(env), ACCESS_TTL);
+  const sessionId = uid('sess');
+  const access = await signJWT({ sub: user.id, role: user.role, email: user.email, sid: sessionId, ver: String(env.JWT_VERSION || '1') }, authSecret(env), ACCESS_TTL);
   const refresh = uid('rt') + crypto.randomUUID().replace(/-/g, '');
-  await db.insert('sessions', { id: uid('sess'), user_id: user.id, refresh_hash: await sha256(refresh), device, ip, created_at: now(), expires_at: new Date(Date.now() + REFRESH_TTL_MS).toISOString() });
+  await db.insert('sessions', { id: sessionId, user_id: user.id, refresh_hash: await sha256(refresh), device, ip, created_at: now(), expires_at: new Date(Date.now() + REFRESH_TTL_MS).toISOString() });
+  // 单用户会话上限 20，自动清理最旧
+  const cnt = await db.one('SELECT COUNT(*) n FROM sessions WHERE user_id=? AND revoked_at IS NULL AND expires_at > ?', user.id, now());
+  if (cnt && cnt.n > 20) {
+    const olds = await db.all('SELECT id FROM sessions WHERE user_id=? AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at ASC LIMIT ?', user.id, now(), cnt.n - 20);
+    for (const o of olds) await db.update('sessions', o.id, { revoked_at: now() });
+  }
   return { access, refresh, expires_in: REFRESH_TTL_MS };
 }
 
 async function sendMail(db, to, kind, subject, body) {
   await db.insert('email_outbox', { id: uid('mail'), to_email: to, kind, subject, body, created_at: now() });
 }
-const code6 = () => String(Math.floor(100000 + Math.random() * 900000));
+const code6 = () => {
+  const arr = crypto.getRandomValues(new Uint32Array(1));
+  return String(100000 + (arr[0] % 900000));
+};
 
 // 公开接口之外的路由要求登录
 const PUBLIC = new Set(['/register', '/login', '/refresh', '/forgot-password', '/reset-password']);
@@ -53,15 +79,16 @@ app.use('*', async (c, next) => {
 
 // ---------- 注册 ----------
 app.post('/register', async (c) => {
-  if (rateLimit(c, 'auth')) return;
+  if (await rateLimit(c, 'auth')) return;
   const { email, password, name } = await c.req.json().catch(() => ({}));
   const db = c.get('db');
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email || '')) return c.json({ error: '邮箱格式不正确' }, 400);
-  if (!password || password.length < 8) return c.json({ error: '密码至少 8 位' }, 400);
+  if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: '邮箱格式不正确' }, 400);
+  if (typeof password !== 'string' || password.length < 8) return c.json({ error: '密码至少 8 位' }, 400);
   if (await db.one('SELECT id FROM users WHERE email=?', email.toLowerCase())) return c.json({ error: '该邮箱已注册' }, 400);
   const userCount = await db.one('SELECT COUNT(*) n FROM users');
   const id = uid('u_');
-  await db.insert('users', { id, email: email.toLowerCase(), password_hash: await hashPassword(password), role: userCount.n === 0 ? 'admin' : 'user', status: 'active', email_verified: 0, created_at: now() });
+  const bootstrap = c.env.BOOTSTRAP_TOKEN && c.req.header('x-shuge-bootstrap') === c.env.BOOTSTRAP_TOKEN;
+  await db.insert('users', { id, email: email.toLowerCase(), password_hash: await hashPassword(password), role: bootstrap && userCount.n === 0 ? 'admin' : 'user', status: 'active', email_verified: 0, created_at: now() });
   await db.insert('user_profiles', { user_id: id, name: name || email.split('@')[0], avatar: '', title: '', bio: '', company: '', updated_at: now() });
   const code = code6();
   await db.insert('password_resets', { id: uid('vr'), user_id: id, code_hash: await sha256('verify:' + code), expires_at: new Date(Date.now() + 30 * 60000).toISOString() });
@@ -75,7 +102,7 @@ app.post('/register', async (c) => {
 
 // ---------- 登录 ----------
 app.post('/login', async (c) => {
-  if (rateLimit(c, 'auth')) return;
+  if (await rateLimit(c, 'auth')) return;
   const { email, password } = await c.req.json().catch(() => ({}));
   const db = c.get('db');
   const user = await db.one('SELECT * FROM users WHERE email=?', (email || '').toLowerCase());
@@ -88,15 +115,30 @@ app.post('/login', async (c) => {
   return c.json({ user: publicUser(user, prof), ...tokens });
 });
 
-// ---------- 刷新 Token（轮换） ----------
+// ---------- 刷新 Token（轮换，10s 宽限期防并发踢下线） ----------
 app.post('/refresh', async (c) => {
+  if (await rateLimit(c, 'auth')) return;
   const { refresh } = await c.req.json().catch(() => ({}));
   const db = c.get('db');
-  const sess = await db.one('SELECT * FROM sessions WHERE refresh_hash=? AND revoked_at IS NULL', await sha256(refresh || ''));
+  const hash = await sha256(refresh || '');
+  let sess = await db.one('SELECT * FROM sessions WHERE refresh_hash=? AND revoked_at IS NULL', hash);
+  // 宽限期：刚撤销 10s 内仍允许一次（并发刷新）
+  if (!sess) {
+    const recent = await db.one('SELECT * FROM sessions WHERE refresh_hash=? AND revoked_at IS NOT NULL ORDER BY revoked_at DESC LIMIT 1', hash);
+    if (recent && Date.now() - new Date(recent.revoked_at).getTime() < 10000) {
+      sess = recent;
+      // 已轮换过，直接返回错误避免重放
+      return c.json({ error: '刷新令牌已使用，请重新登录' }, 401);
+    }
+  }
   if (!sess || new Date(sess.expires_at) < new Date()) return c.json({ error: '刷新令牌无效，请重新登录' }, 401);
   const user = await db.one('SELECT * FROM users WHERE id=?', sess.user_id);
   if (!user || user.status !== 'active') return c.json({ error: '账号不可用' }, 401);
-  await db.update('sessions', sess.id, { revoked_at: now() });
+  if (!sess.revoked_at) {
+    // Rotate atomically so two concurrent refresh requests cannot both mint tokens.
+    const rotated = await db.run('UPDATE sessions SET revoked_at=? WHERE id=? AND revoked_at IS NULL', now(), sess.id);
+    if (rotated?.meta && rotated.meta.changes !== 1) return c.json({ error: '刷新令牌已使用，请重新登录' }, 401);
+  }
   const tokens = await issueTokens(c.env, db, user, sess.device, c.req.header('cf-connecting-ip') || '');
   const prof = await db.one('SELECT * FROM user_profiles WHERE user_id=?', user.id);
   return c.json({ user: publicUser(user, prof), ...tokens });
@@ -110,6 +152,8 @@ app.post('/logout', async (c) => {
     const s = await db.one('SELECT id FROM sessions WHERE refresh_hash=?', await sha256(refresh));
     if (s) await db.update('sessions', s.id, { revoked_at: now() });
   }
+  const current = c.get('user')?.sessionId;
+  if (current) await db.update('sessions', current, { revoked_at: now() });
   return c.json({ ok: true });
 });
 
@@ -125,7 +169,7 @@ app.get('/me', async (c) => {
 // ---------- 修改密码 ----------
 app.post('/change-password', async (c) => {
   const { old_password, new_password } = await c.req.json().catch(() => ({}));
-  if (!new_password || new_password.length < 8) return c.json({ error: '新密码至少 8 位' }, 400);
+  if (typeof new_password !== 'string' || new_password.length < 8) return c.json({ error: '新密码至少 8 位' }, 400);
   const db = c.get('db'); const user = c.get('user');
   const full = await db.one('SELECT * FROM users WHERE id=?', user.id);
   if (!(await verifyPassword(old_password || '', full.password_hash))) return c.json({ error: '原密码错误' }, 400);
@@ -136,7 +180,7 @@ app.post('/change-password', async (c) => {
 
 // ---------- 忘记密码 / 重置 ----------
 app.post('/forgot-password', async (c) => {
-  if (rateLimit(c, 'auth')) return;
+  if (await rateLimit(c, 'auth')) return;
   const { email } = await c.req.json().catch(() => ({}));
   const db = c.get('db');
   const user = await db.one('SELECT * FROM users WHERE email=?', (email || '').toLowerCase());
@@ -148,10 +192,10 @@ app.post('/forgot-password', async (c) => {
   return c.json({ ok: true, message: '如果邮箱存在，验证码已发送' });
 });
 app.post('/reset-password', async (c) => {
-  if (rateLimit(c, 'auth')) return;
+  if (await rateLimit(c, 'auth')) return;
   const { email, code, new_password } = await c.req.json().catch(() => ({}));
   if (!/^[0-9]{6}$/.test(code || '')) return c.json({ error: '验证码格式错误' }, 400);
-  if (!new_password || new_password.length < 8) return c.json({ error: '新密码至少 8 位' }, 400);
+  if (typeof new_password !== 'string' || new_password.length < 8) return c.json({ error: '新密码至少 8 位' }, 400);
   const db = c.get('db');
   const user = await db.one('SELECT * FROM users WHERE email=?', (email || '').toLowerCase());
   if (!user) return c.json({ error: '验证码错误或已过期' }, 400);
@@ -165,6 +209,7 @@ app.post('/reset-password', async (c) => {
 
 // ---------- 邮箱验证 ----------
 app.post('/verify-email', async (c) => {
+  if (await rateLimit(c, 'auth')) return;
   const { code } = await c.req.json().catch(() => ({}));
   if (!/^[0-9]{6}$/.test(code || '')) return c.json({ error: '验证码格式错误' }, 400);
   const db = c.get('db'); const user = c.get('user');
@@ -175,7 +220,7 @@ app.post('/verify-email', async (c) => {
   return c.json({ ok: true });
 });
 app.post('/resend-verify', async (c) => {
-  if (rateLimit(c, 'auth')) return;
+  if (await rateLimit(c, 'auth')) return;
   const db = c.get('db'); const user = c.get('user');
   const full = await db.one('SELECT * FROM users WHERE id=?', user.id);
   const code = code6();
@@ -187,6 +232,7 @@ app.post('/resend-verify', async (c) => {
 // ---------- 资料 / 头像 ----------
 app.put('/profile', async (c) => {
   const { name, avatar, title, bio, company } = await c.req.json().catch(() => ({}));
+  if (avatar !== undefined && typeof avatar !== 'string') return c.json({ error: '头像格式不正确' }, 400);
   if (avatar && avatar.length > 512 * 1024) return c.json({ error: '头像过大（上限 512KB）' }, 400);
   if (avatar && !avatar.startsWith('data:image/')) return c.json({ error: '头像必须是图片' }, 400);
   const db = c.get('db'); const user = c.get('user');
@@ -216,7 +262,7 @@ app.get('/api-keys', async (c) => {
   return c.json({ keys });
 });
 app.post('/api-keys', async (c) => {
-  if (rateLimit(c, 'auth')) return;
+  if (await rateLimit(c, 'auth')) return;
   const { name } = await c.req.json().catch(() => ({}));
   const db = c.get('db'); const user = c.get('user');
   const raw = 'sg_' + crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, '').slice(0, 16);

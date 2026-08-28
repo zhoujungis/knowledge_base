@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
-import { BookOpenText, Boxes, Crown, Database, FileText, Loader2, MessageCircle, Minus, Plus, Search, Settings, Trash2, UserPlus, Users } from 'lucide-react';
+import { BookOpenText, Boxes, Crown, Database, FileText, MessageCircle, Minus, Search, Settings, Trash2, UserPlus, Users } from 'lucide-react';
 import { api, fmtBytes, fmtNum } from '../lib/api.jsx';
-import { Badge, Button, Card, Empty, Field, Spinner, StatusBadge, inputCls, useToast } from '../lib/ui.jsx';
+import { Badge, Button, Card, Empty, Field, Spinner, inputCls, useToast } from '../lib/ui.jsx';
 import { DocRow, DocUploader } from '../components/DocUploader.jsx';
 import ChatPanel from '../components/ChatPanel.jsx';
 
@@ -49,7 +49,7 @@ export default function KnowledgeDetail() {
               </div>
             </div>
           </div>
-          <div className="flex gap-1 mt-4">
+          <div className="flex gap-1 mt-4 overflow-x-auto -mx-1 px-1">
             {TABS.map(t => (
               <Link key={t.key} to={`/knowledge/${id}/${t.key}`}
                 className={`flex items-center gap-1.5 px-3.5 py-2 text-[13px] rounded-t-lg border-b-2 transition-colors ${
@@ -79,7 +79,11 @@ function PageShell({ children }) { return <div className="h-full flex items-cent
 function DocumentsTab({ kb, onChanged }) {
   const toast = useToast();
   const [docs, setDocs] = useState(null);
-  const load = useCallback(() => api(`/docs?kb_id=${kb.id}`).then(d => setDocs(d.list)).catch(() => {}), [kb.id]);
+  const [error, setError] = useState('');
+  const load = useCallback(() => {
+    setError('');
+    return api(`/docs?kb_id=${kb.id}`).then(d => setDocs(d.list)).catch(e => setError(e.message || '文档加载失败'));
+  }, [kb.id]);
   useEffect(() => { load(); }, [load]);
   const [drag, setDrag] = useState(false);
 
@@ -108,6 +112,7 @@ function DocumentsTab({ kb, onChanged }) {
           <h3 className="font-display font-bold text-[15px]">文档（{docs?.length ?? '…'}）</h3>
           <DocUploader kbId={kb.id} onUploaded={load} />
         </div>
+        {error && <div className="mb-3 flex items-center justify-between gap-3 rounded-md border border-cinnabar/30 bg-cinnabar/5 px-3 py-2 text-[12.5px] text-cinnabar" role="alert"><span>{error}</span><Button size="xs" variant="outline" onClick={load}>重试</Button></div>}
         <div onDragOver={e => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={onDrop}
           className={`rounded-xl border-2 border-dashed transition-colors min-h-[100px] ${drag ? 'border-cinnabar bg-cinnabar/5' : 'border-line/80'}`}>
           {docs === null ? <Spinner /> : !docs.length ? (
@@ -128,11 +133,13 @@ function SearchTab({ kb }) {
   const [q, setQ] = useState('');
   const [res, setRes] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
   const doSearch = async () => {
     if (!q.trim()) return;
     setBusy(true);
+    setError('');
     try { setRes(await api('/manage/search', { method: 'POST', body: { query: q.trim(), kb_id: kb.id, top_k: 8 } })); }
-    catch { /* ignore */ }
+    catch (e) { setError(e.message || '检索失败'); }
     setBusy(false);
   };
   return (
@@ -142,6 +149,7 @@ function SearchTab({ kb }) {
           <input className={inputCls} placeholder={`在「${kb.name}」中混合检索（Vector + BM25 + Rerank）…`} value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => e.key === 'Enter' && doSearch()} autoFocus />
           <Button onClick={doSearch} loading={busy} icon={Search}>检索</Button>
         </div>
+        {error && <div className="mt-3 text-[12.5px] text-cinnabar" role="alert">{error}</div>}
         {res && (
           <div className="mt-5 space-y-2.5 fade-up">
             <div className="text-[12px] text-ink-faint font-mono">{res.results.length} 条命中 · 耗时 {res.latency_ms}ms {res.injection ? '· ⚠️ 检测到注入特征' : ''}</div>
@@ -181,17 +189,17 @@ function MembersTab({ kb, onChanged }) {
     catch (e) { toast(e.message, 'error'); }
     setBusy(false);
   };
-  const change = async (uid, newRole) => { await api(`/kb/${kb.id}/members/${uid}`, { method: 'PUT', body: { role: newRole } }); onChanged(); };
-  const remove = async (uid) => { await api(`/kb/${kb.id}/members/${uid}`, { method: 'DELETE' }); toast('已移除', 'success'); onChanged(); };
+  const change = async (uid, newRole) => { try { await api(`/kb/${kb.id}/members/${uid}`, { method: 'PUT', body: { role: newRole } }); onChanged(); } catch (e) { toast(e.message, 'error'); } };
+  const remove = async (uid) => { try { await api(`/kb/${kb.id}/members/${uid}`, { method: 'DELETE' }); toast('已移除', 'success'); onChanged(); } catch (e) { toast(e.message, 'error'); } };
   return (
     <div className="h-full overflow-y-auto">
       <div className="max-w-3xl mx-auto px-6 py-6">
         {kb.role === 'owner' && (
           <Card className="mb-4">
             <div className="text-[13px] font-medium mb-3">邀请成员（对方需已注册）</div>
-            <div className="flex gap-2">
+            <div className="flex flex-col sm:flex-row gap-2">
               <input className={inputCls} placeholder="member@example.com" value={email} onChange={e => setEmail(e.target.value)} />
-              <select className={`${inputCls} !w-32`} value={role} onChange={e => setRole(e.target.value)}>
+              <select className={`${inputCls} !w-full sm:!w-32`} value={role} onChange={e => setRole(e.target.value)}>
                 <option value="viewer">查看者</option><option value="editor">编辑者</option>
               </select>
               <Button onClick={add} loading={busy} icon={UserPlus}>邀请</Button>
@@ -211,7 +219,7 @@ function MembersTab({ kb, onChanged }) {
                   <select className="text-xs border border-line rounded-md bg-white/70 px-2 py-1.5" value={m.role} onChange={e => change(m.id, e.target.value)}>
                     <option value="viewer">查看者</option><option value="editor">编辑者</option>
                   </select>
-                  <button className="p-1.5 rounded-md text-ink-faint hover:text-cinnabar hover:bg-cinnabar/10" onClick={() => remove(m.id)}><Minus size={13} /></button>
+                  <button aria-label={`移除 ${m.name || m.email}`} title="移除成员" className="p-1.5 rounded-md text-ink-faint hover:text-cinnabar hover:bg-cinnabar/10" onClick={() => remove(m.id)}><Minus size={13} /></button>
                 </div>
               ) : <Badge tone={m.role === 'owner' ? 'ink' : m.role === 'editor' ? 'gold' : 'neutral'}>{m.role === 'owner' ? '所有者' : m.role === 'editor' ? '编辑者' : '查看者'}</Badge>}
             </div>

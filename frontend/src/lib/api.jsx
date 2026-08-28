@@ -2,7 +2,7 @@
 let accessToken = localStorage.getItem('sg_access') || '';
 let refreshToken = localStorage.getItem('sg_refresh') || '';
 let refreshPromise = null;
-const onLogoutCbs = [];
+const onLogoutCbs = new Set();
 const PUBLIC_AUTH_PATHS = new Set([
   '/auth/register',
   '/auth/login',
@@ -17,7 +17,7 @@ export function setTokens(access, refresh) {
   if (refresh) localStorage.setItem('sg_refresh', refresh); else localStorage.removeItem('sg_refresh');
 }
 export const getAccess = () => accessToken;
-export function onLogout(cb) { onLogoutCbs.push(cb); }
+export function onLogout(cb) { onLogoutCbs.add(cb); return () => onLogoutCbs.delete(cb); }
 export function logoutLocal() {
   setTokens('', '');
   onLogoutCbs.forEach(cb => cb());
@@ -58,21 +58,31 @@ export async function api(path, { method = 'GET', body, form, raw = false } = {}
   return data;
 }
 
-// SSE 流式 POST：逐事件回调 onEvent(name, data)
-export async function streamPost(path, body, onEvent) {
-  const res = await fetch(`/api${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}) },
-    body: JSON.stringify(body),
-  });
+// SSE 流式 POST：逐事件回调 onEvent(name, data)，支持 AbortSignal
+export async function streamPost(path, body, onEvent, { signal } = {}) {
+  // 若已过期，先尝试刷新
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  const headers = { 'Content-Type': 'application/json', ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}) };
+  let res = await fetch(`/api${path}`, { method: 'POST', headers, body: JSON.stringify(body), signal });
+  // 401 时尝试刷新后重放一次（流式也需要）
+  if (res.status === 401 && refreshToken) {
+    try {
+      refreshPromise = refreshPromise || doRefresh().finally(() => { refreshPromise = null; });
+      await refreshPromise;
+      headers.Authorization = `Bearer ${accessToken}`;
+      res = await fetch(`/api${path}`, { method: 'POST', headers, body: JSON.stringify(body), signal });
+    } catch { logoutLocal(); }
+  }
+  if (res.status === 401) logoutLocal();
   if (!res.ok || !res.body) {
     const err = await res.json().catch(() => ({}));
     throw new ApiError(err.error || `流式请求失败 (${res.status})`, res.status);
   }
   const reader = res.body.getReader();
   const dec = new TextDecoder();
-  let buf = '', event = 'message';
+  let buf = '';
   while (true) {
+    if (signal?.aborted) { try { await reader.cancel(); } catch {} throw new DOMException('Aborted', 'AbortError'); }
     const { done, value } = await reader.read();
     if (done) break;
     buf += dec.decode(value, { stream: true });
@@ -86,6 +96,12 @@ export async function streamPost(path, body, onEvent) {
       }
       if (data) { try { onEvent(ev, JSON.parse(data)); } catch { /* skip */ } }
     }
+  }
+  buf += dec.decode();
+  if (buf.trim()) {
+    let ev = 'message'; let data = '';
+    for (const line of buf.split('\n')) { if (line.startsWith('event:')) ev = line.slice(6).trim(); else if (line.startsWith('data:')) data += line.slice(5).trim(); }
+    if (data) { try { onEvent(ev, JSON.parse(data)); } catch { /* ignore malformed trailing frame */ } }
   }
 }
 

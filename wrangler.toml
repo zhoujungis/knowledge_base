@@ -1,56 +1,27 @@
-# 書閣 ShuGe — Cloudflare 版（Workers + D1 + R2 + Queue + Vectorize + Workers AI）
-# 本地开发：wrangler dev（仅本地模拟 D1/R2/Queue）
-# 生产部署：wrangler deploy --env production（附加 Vectorize 与 Workers AI 绑定）
-
 name = "shuge"
-main = "worker/index.mjs"
 compatibility_date = "2025-07-18"
 compatibility_flags = ["nodejs_compat"]
+pages_build_output_dir = "./frontend/dist"
 
-# ---------- 静态资源（未命中的路径交给 Worker 回退 index.html） ----------
-assets = { directory = "./frontend/dist", not_found_handling = "none" }
-
-# 允许 Worker 直接 import index.html（SPA 回退用）
-[[rules]]
-type = "Text"
-globs = ["**/*.html"]
-
-# ---------- D1 数据库 ----------
 [[d1_databases]]
 binding = "DB"
 database_name = "shuge"
-database_id = "00000000-0000-0000-0000-000000000000" # wrangler d1 create shuge 后替换为真实 ID
+# Replace with the ID returned by `wrangler d1 create shuge` before deployment.
+database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 
-# ---------- R2 对象存储（原始文件） ----------
 [[r2_buckets]]
 binding = "BUCKET"
 bucket_name = "shuge-files"
 
-# ---------- Queue 文档处理队列 ----------
-[[queues.producers]]
-binding = "QUEUE"
-queue = "shuge-ingest"
-
-[[queues.consumers]]
-queue = "shuge-ingest"
-max_batch_size = 1
-max_batch_timeout = 2
-max_retries = 2
-
-# ---------- 变量 ----------
-[vars]
-VECTOR_DIM = 1024        # Workers AI bge-m3 维度
-
-# ---------- 本地开发密钥（.dev.vars 中的 SHUGE_SECRET 覆盖） ----------
-
-# ============ 生产环境追加绑定 ============
-[env.production]
-
-# Workers AI（Embedding / Chat）
-ai = { binding = "AI" }
-
-# Vectorize 向量索引（wrangler vectorize create shuge-chunks --dimensions=1024 --metric=cosine）
-[[env.production.vectorize]]
+[[vectorize]]
 binding = "VECTOR"
 index_name = "shuge-chunks"
+
+[vars]
+VECTOR_DIM = 1024
+ENV = "production"
+ALLOWED_ORIGINS = ""
+
+# Configure these with `wrangler pages secret put`:
+# SHUGE_SECRET, BOOTSTRAP_TOKEN, BOOTSTRAP_ADMIN_PASSWORD, BOOTSTRAP_DEMO_PASSWORD

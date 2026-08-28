@@ -3,19 +3,21 @@ import { Link, useNavigate } from 'react-router-dom';
 import { ArrowRight, BookOpenText, Boxes, Cpu, Database, FileText, MessageCircle, Plus, Upload } from 'lucide-react';
 import { api, fmtBytes, fmtNum, timeAgo } from '../lib/api.jsx';
 import { useAuth } from '../lib/auth.jsx';
-import { Card, DocIcon, Progress, Spinner, StatCard, StatusBadge, useToast, Button } from '../lib/ui.jsx';
+import { Card, DocIcon, Progress, Spinner, StatCard, StatusBadge, Button } from '../lib/ui.jsx';
 
 export default function Dashboard() {
   const { user } = useAuth();
   const nav = useNavigate();
   const [kbs, setKbs] = useState(null);
   const [docs, setDocs] = useState(null);
+  const [error, setError] = useState('');
 
   useEffect(() => {
-    api('/kb').then(d => setKbs(d.list)).catch(() => {});
-    api('/docs').then(d => setDocs(d.list)).catch(() => {});
+    setError('');
+    Promise.all([api('/kb'), api('/docs')]).then(([kb, doc]) => { setKbs(kb.list); setDocs(doc.list); }).catch(e => setError(e.message || '数据加载失败'));
   }, []);
 
+  if (error) return <div className="h-full flex items-center justify-center p-6"><div className="text-center"><div className="text-cinnabar text-sm mb-3">{error}</div><Button variant="outline" onClick={() => window.location.reload()}>重试</Button></div></div>;
   if (!kbs || !docs) return <div className="h-full flex items-center justify-center"><Spinner /></div>;
 
   const totals = kbs.reduce((a, k) => ({ docs: a.docs + k.stats.documents, chunks: a.chunks + k.stats.chunks, vectors: a.vectors + k.stats.vectors, qa: a.qa + k.stats.qa, bytes: a.bytes + k.stats.bytes }), { docs: 0, chunks: 0, vectors: 0, qa: 0, bytes: 0 });
@@ -26,15 +28,15 @@ export default function Dashboard() {
     <div className="h-full overflow-y-auto">
       <div className="max-w-6xl mx-auto px-6 py-7">
         {/* 头部 */}
-        <div className="flex items-end justify-between fade-up">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between fade-up">
           <div>
             <div className="font-mono text-[11px] text-ink-faint tracking-[0.2em] mb-1.5">DASHBOARD · 工作台</div>
             <h1 className="font-display font-black text-[26px]">{greeting()}，{user.name}</h1>
             <p className="text-[13px] text-ink-soft mt-1">你的私人藏书阁已收录 <strong className="font-mono">{fmtNum(totals.chunks)}</strong> 个知识切片，今日可随时续上研究。</p>
           </div>
-          <div className="flex gap-2">
-            <Button variant="outline" icon={Plus} onClick={() => nav('/knowledge')}>新建知识库</Button>
-            <Button icon={MessageCircle} onClick={() => nav('/chat')}>开始提问</Button>
+          <div className="flex gap-2 w-full sm:w-auto">
+            <Button variant="outline" icon={Plus} className="flex-1 sm:flex-none" onClick={() => nav('/knowledge')}>新建知识库</Button>
+            <Button icon={MessageCircle} className="flex-1 sm:flex-none" onClick={() => nav('/chat')}>开始提问</Button>
           </div>
         </div>
 
@@ -116,7 +118,7 @@ function PipelineList({ docs }) {
       force(x => x + 1);
     }, 1200);
     return () => clearInterval(timer);
-  }, [docs.map(d => d.id).join(',')]); // eslint-disable-line
+  }, [docs.map(d => d.id).join(',')]);
   return (
     <div className="space-y-3">
       {docs.map(d => {

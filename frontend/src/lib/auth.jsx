@@ -18,7 +18,8 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     if (!getAccess()) { setBooting(false); return; }
     loadMe().finally(() => setBooting(false));
-    onLogout(() => setUser(null));
+    const unsubscribe = onLogout(() => setUser(null));
+    return unsubscribe;
   }, [loadMe]);
 
   const login = async (email, password) => {

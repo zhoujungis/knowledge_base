@@ -3,13 +3,16 @@
   "version": "2.0.0",
   "private": true,
   "type": "module",
+  "engines": { "node": ">=22" },
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy --env production",
+    "dev": "npm run build:front && wrangler pages dev frontend/dist --binding ENV=development",
+    "deploy": "npm run build:front && wrangler pages deploy frontend/dist --project-name shuge",
     "db:migrate": "wrangler d1 migrations apply shuge",
-    "db:migrate:prod": "wrangler d1 migrations apply shuge --env production",
-    "db:seed": "curl -s -X POST http://localhost:8787/api/admin/init-demo",
-    "build:front": "cd frontend && npm run build"
+    "db:migrate:prod": "wrangler d1 migrations apply shuge --remote",
+    "db:seed": "node scripts/seed-pages.mjs",
+    "build:front": "cd frontend && npm run build",
+    "lint": "eslint worker frontend/src functions scripts",
+    "cron:cleanup": "node scripts/cleanup-pages.mjs"
   },
   "dependencies": {
     "fflate": "^0.8.2",
@@ -18,6 +21,9 @@
     "pdf-parse": "^1.1.1"
   },
   "devDependencies": {
+    "@eslint/js": "^9.7.0",
+    "eslint": "^9.7.0",
+    "eslint-plugin-react": "^7.37.5",
     "wrangler": "^4.124.0"
   }
 }

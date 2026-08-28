@@ -1,5 +1,5 @@
 // 多格式解析器：PDF/DOCX/PPTX/XLSX/CSV/TXT/MD/HTML/JSON/XML/EPUB/图片 + URL/YouTube/GitHub/RSS/微信公众号
-// Workers 版：ZIP 解析使用纯 JS 的 fflate，避免 Node 依赖。
+// Pages 版：ZIP 解析使用纯 JS 的 fflate，避免 Node 依赖。
 import { unzipSync } from 'fflate';
 import { bad } from './util.mjs';
 
@@ -17,7 +17,14 @@ function toText(b) {
   }
 }
 // fflate 解包为 { filename: Uint8Array }
-const readZip = (buffer) => unzipSync(toU8(buffer));
+const readZip = (buffer) => {
+  const files = unzipSync(toU8(buffer));
+  const names = Object.keys(files);
+  if (names.length > 10000) throw bad('压缩文档条目过多');
+  const total = names.reduce((sum, name) => sum + (files[name]?.byteLength || 0), 0);
+  if (total > 200 * 1024 * 1024) throw bad('压缩文档解压后超过 200MB 限制');
+  return files;
+};
 
 export const FILE_TYPES = {
   pdf: { ext: '.pdf', mime: 'application/pdf', label: 'PDF' },
@@ -39,6 +46,22 @@ export const FILE_TYPES = {
   gif: { ext: '.gif', mime: 'image/gif', label: '图片' },
 };
 export const MAX_FILE_SIZE = 50 * 1024 * 1024;
+export const ALLOWED_EXTS = new Set(Object.keys(FILE_TYPES));
+// 魔数校验：防后缀欺骗
+const MAGIC = {
+  pdf: [0x25, 0x50, 0x44, 0x46],
+  png: [0x89, 0x50, 0x4E, 0x47],
+  jpg: [0xFF, 0xD8, 0xFF],
+  zip: [0x50, 0x4B], // docx/pptx/xlsx/epub 均为 zip
+};
+export function validateMagic(buffer, type) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (type === 'pdf' && !MAGIC.pdf.every((b, i) => bytes[i] === b)) return false;
+  if (type === 'png' && !MAGIC.png.every((b, i) => bytes[i] === b)) return false;
+  if ((type === 'jpg' || type === 'jpeg') && !MAGIC.jpg.every((b, i) => bytes[i] === b)) return false;
+  if (['docx', 'pptx', 'xlsx', 'epub'].includes(type) && !MAGIC.zip.every((b, i) => bytes[i] === b)) return false;
+  return true;
+}
 
 const clean = (s) => s.replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 
@@ -64,6 +87,7 @@ async function parsePdf(buffer) {
   const pages = [];
   let idx = 0;
   const render = (pageData) => pageData.getTextContent().then((tc) => {
+    const pageIndex = idx++;
     let lastY = null, text = '';
     for (const item of tc.items) {
       if (!item.str) continue;
@@ -72,8 +96,7 @@ async function parsePdf(buffer) {
       text += item.str + ' ';
       lastY = y;
     }
-    idx++;
-    pages.push(text.trim());
+    pages[pageIndex] = text.trim();
     return text;
   });
   const data = await pdf(buffer, { pagerender: render });
@@ -158,13 +181,70 @@ export async function parseFile(buffer, type, name) {
   }
 }
 
-// ---------- 网络来源 ----------
-const fetchTimeout = (url, init = {}, ms = 15000) =>
-  fetch(url, { ...init, redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0 (ShuGe-Bot)', ...(init.headers || {}) }, signal: AbortSignal.timeout(ms) });
+// ---------- 网络来源（SSRF 防护：禁止私有网段） ----------
+export function isPrivateHost(host) {
+  const value = String(host || '').replace(/[\[\]]/g, '').toLowerCase().replace(/\.$/, '');
+  if (value === 'localhost' || value.endsWith('.localhost') || value.endsWith('.local')) return true;
+  if (value.includes(':')) return value === '::1' || value.startsWith('fc') || value.startsWith('fd') || value.startsWith('fe8') || value.startsWith('fe9') || value.startsWith('fea') || value.startsWith('feb') || value.startsWith('::ffff:10.') || value.startsWith('::ffff:127.') || value.startsWith('::ffff:192.168.') || value.startsWith('::ffff:172.');
+  const parts = value.split('.');
+  if (parts.length === 4 && parts.every(p => /^\d+$/.test(p) && +p <= 255)) {
+    const [a, b] = parts.map(Number);
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  }
+  if (/^\d+$/.test(value)) {
+    const n = Number(value);
+    if (!Number.isSafeInteger(n) || n < 0 || n > 0xffffffff) return false;
+    const a = Math.floor(n / 0x1000000), b = Math.floor(n / 0x10000) % 256;
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  }
+  return false;
+}
+function assertPublicUrl(url) {
+  try {
+    const u = new URL(url);
+    if (!/^https?:$/.test(u.protocol)) throw new Error('仅支持 http(s)');
+    if (isPrivateHost(u.hostname)) throw bad('禁止访问内网地址');
+  } catch (e) {
+    if (e instanceof Error && e.message.includes('禁止')) throw e;
+    throw bad('URL 格式不正确');
+  }
+}
+const fetchTimeout = async (url, init = {}, ms = 15000, redirects = 0) => {
+  assertPublicUrl(url);
+  const res = await fetch(url, { ...init, redirect: 'manual', headers: { 'User-Agent': 'Mozilla/5.0 (ShuGe-Bot)', ...(init.headers || {}) }, signal: AbortSignal.timeout(ms) });
+  if (res.status >= 300 && res.status < 400) {
+    if (redirects >= 3) throw bad('URL 重定向次数过多');
+    const location = res.headers.get('location');
+    if (!location) throw bad('URL 重定向地址无效');
+    return fetchTimeout(new URL(location, url).toString(), init, ms, redirects + 1);
+  }
+  const length = Number(res.headers.get('content-length'));
+  if (Number.isFinite(length) && length > 2 * 1024 * 1024) throw bad('远程内容超过 2MB 限制');
+  return res;
+};
+
+async function readTextLimited(res, maxBytes = 2 * 1024 * 1024) {
+  const reader = res.body?.getReader();
+  if (!reader) return '';
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) { await reader.cancel(); throw bad('远程内容超过 2MB 限制'); }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return new TextDecoder().decode(bytes);
+}
 
 export async function parseUrl(sourceUrl) {
   const url = String(sourceUrl || '').trim();
   if (!/^https?:\/\//i.test(url)) throw bad('URL 必须以 http:// 或 https:// 开头');
+  assertPublicUrl(url);
 
   // YouTube：oEmbed 获取元信息
   if (/youtube\.com\/watch|youtu\.be\//.test(url)) {
@@ -182,7 +262,7 @@ export async function parseUrl(sourceUrl) {
     for (const branch of ['HEAD', 'master', 'main']) {
       try {
         const r = await fetchTimeout(`https://raw.githubusercontent.com/${owner}/${repo}/${branch}/README.md`, {}, 10000);
-        if (r.ok) { readme = await r.text(); break; }
+        if (r.ok) { readme = await readTextLimited(r); break; }
       } catch { /* try next */ }
     }
     const text = `# ${owner}/${repo}\n\n描述：${info?.description || '无'}\nStars：${info?.stargazers_count ?? '-'}　语言：${info?.language || '-'}\n链接：${url}\n\n${readme.slice(0, 200000)}`;
@@ -191,7 +271,7 @@ export async function parseUrl(sourceUrl) {
   // RSS / 普通网页（含微信公众号文章）
   const res = await fetchTimeout(url).catch(() => { throw bad('无法访问该 URL（网络不可达或超时）'); });
   if (!res.ok) throw bad(`抓取失败：HTTP ${res.status}`);
-  const body = await res.text();
+  const body = await readTextLimited(res);
   if (/<rss|<feed[\s>]/i.test(body.slice(0, 2000))) {
     const items = [...body.matchAll(/<item>([\s\S]*?)<\/item>|<entry>([\s\S]*?)<\/entry>/g)].slice(0, 40).map(m => {
       const xml = m[1] || m[2];

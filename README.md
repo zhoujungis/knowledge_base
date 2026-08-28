@@ -5,11 +5,11 @@
 > 一个构建在 **Cloudflare 全家桶** 之上的现代化 AI 知识库（RAG）系统 —— 上传文档、自动解析分块、向量化索引、混合检索、流式问答，全部托管在全球边缘网络。
 
 ![version](https://img.shields.io/badge/version-2.0.0-8b5cf6?style=flat-square&logo=semver)
-![platform](https://img.shields.io/badge/platform-Cloudflare%20Workers-f6821f?style=flat-square&logo=cloudflare)
-![runtime](https://img.shields.io/badge/runtime-Workers%20%26%20D1-000000?style=flat-square&logo=wrangler)
+![platform](https://img.shields.io/badge/platform-Cloudflare%20Pages-f6821f?style=flat-square&logo=cloudflare)
+![runtime](https://img.shields.io/badge/runtime-Pages%20Functions%20%26%20D1-000000?style=flat-square&logo=wrangler)
 ![frontend](https://img.shields.io/badge/frontend-React%2018%20%2B%20Vite%206-61dafb?style=flat-square&logo=react)
 ![backend](https://img.shields.io/badge/backend-Hono-ff9800?style=flat-square&logo=hono)
-![ai](https://img.shields.io/badge/AI-Workers%20AI%20%7C%20OpenAI%20兼容-8b5cf6?style=flat-square&logo=openai)
+![ai](https://img.shields.io/badge/AI-OpenAI%20兼容%20%7C%20本地回退-8b5cf6?style=flat-square&logo=openai)
 ![license](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
 </div>
@@ -72,7 +72,7 @@
 
 ### 📄 多格式文档解析
 
-内置纯 JS 解析器（无 Node 依赖，Workers 原生可跑），单文件上限 **50MB**：
+内置纯 JS 解析器（无 Node 依赖，可在 Pages Functions 原生运行），单文件上限 **50MB**：
 
 | 格式 | 支持 | 说明 |
 |---|---|---|
@@ -109,12 +109,11 @@
 - 支持**重新生成**回答，可置顶对话、调整温度、自定义系统提示词
 - **单文档追问**：进入文档详情页直接针对该文档提问
 
-### 🤖 三级 AI 策略（开箱即用）
+### 🤖 AI 策略（Pages 版）
 
 ```text
 已配置外部模型（OpenAI/DeepSeek/Gemini…）  ──▶ 走兼容接口，流式生成
-Workers AI 绑定（生产环境）                ──▶ @cf/meta/llama-3.1-8b-instruct
-本地开发（无任何绑定）                     ──▶ 哈希向量 + 模板化流式回答（全链路可跑）
+未配置外部模型                           ──▶ 哈希向量 + 抽取式流式回答（全链路可跑）
 ```
 
 - 管理后台可视化配置模型：名称、供应商、Base URL、API Key（**AES-GCM 加密存储**）、温度、max_tokens、top_k、分块大小与重叠、**单价**（用于成本核算）
@@ -140,9 +139,9 @@ Workers AI 绑定（生产环境）                ──▶ @cf/meta/llama-3.1-
 
 ### 🧩 其他
 
-- 完整的用户体系：注册（首用户自动成为管理员）、邮箱验证、忘记密码、修改密码（强制全端下线）、个人资料与头像
+- 完整的用户体系：注册（首次初始化需携带 `BOOTSTRAP_TOKEN` 才授予管理员）、邮箱验证、忘记密码、修改密码（强制全端下线）、个人资料与头像
 - 模拟邮箱收件箱：验证码邮件直接内置展示，演示零配置
-- 一键**演示数据初始化**：预置三国 / 编程 / 游戏开发三个知识库 + 演示账号
+- 一键**演示数据初始化**：预置三国 / 编程 / 游戏开发 / 私人资料四个知识库 + 演示账号
 - 复古「書」主题 UI，衬线字体 + 竖排印章 Logo，全响应式
 
 ---
@@ -153,18 +152,17 @@ Workers AI 绑定（生产环境）                ──▶ @cf/meta/llama-3.1-
 
 ```mermaid
 flowchart LR
-    U[浏览器 React SPA] -->|HTTPS| W[Cloudflare Worker<br/>Hono 路由框架]
+    U[浏览器 React SPA] -->|HTTPS| W[Cloudflare Pages Function<br/>Hono 路由框架]
 
-    subgraph CF[Cloudflare 边缘网络]
-        W -->|静态资源| A[Assets<br/>frontend/dist]
+    subgraph CF[Cloudflare Pages 边缘网络]
+        W -->|静态资源| A[Pages<br/>frontend/dist]
         W -->|SQL 读写| D1[(D1 数据库<br/>SQLite)]
         W -->|原始文件| R2[(R2 对象存储)]
-        W -->|投递任务| Q[Queue<br/>shuge-ingest]
+        W -->|异步处理| Q[Pages waitUntil<br/>文档流水线]
         W -->|向量检索| V[(Vectorize<br/>shuge-chunks)]
-        W -->|Embedding / Chat| AI[Workers AI<br/>bge-m3 / llama-3.1]
     end
 
-    Q -->|消费| W
+    Q -->|执行| W
     W -->|外部模型| EXT[OpenAI / DeepSeek<br/>等兼容接口]
 ```
 
@@ -173,21 +171,19 @@ flowchart LR
 ```mermaid
 sequenceDiagram
     participant B as 浏览器
-    participant W as Worker (Hono)
+    participant W as Pages Function (Hono)
     participant D as D1
     participant R as R2
-    participant Q as Queue
     participant V as Vectorize
-    participant A as Workers AI
 
     B->>W: POST /api/docs/upload (multipart)
     W->>R: 存储原始文件 (kbId/docId.ext)
     W->>D: 写入 documents 记录 (queued)
-    W->>Q: 投递 { documentId }
-    Q-->>W: queue 消费者触发 runPipeline
+    W->>Q: waitUntil { documentId }
+    Q-->>W: 异步触发 runPipeline
     W->>R: 读取文件 → 解析文本
     W->>W: 清洗 → 结构检测 → smartChunk 分块
-    W->>A: 逐块生成 Embedding (bge-m3)
+    W->>W: 逐块生成本地 Embedding 或调用外部兼容 API
     W->>D: 写入 document_chunks + chunk_keywords
     W->>V: upsert 向量 (批量 100)
     W->>D: documents.status = completed
@@ -213,14 +209,14 @@ flowchart TD
     F --> G[结构检测<br/>Markdown 标题 / 第X章 / 编号小节]
     G --> H[智能分块<br/>贪心合并 + 重叠 60 字]
     H --> I{逐块}
-    I -->|1| J[Workers AI Embedding<br/>bge-m3 1024 维]
+    I -->|1| J[本地哈希 Embedding<br/>1024 维]
     I -->|2| K[关键词抽取<br/>CJK 单双字 + 拉丁词]
     J --> L[写入 D1 chunks<br/>embedding BLOB]
     K --> M[批量写入 chunk_keywords<br/>倒排索引]
     L --> N[Vectorize upsert]
     M --> N
     N --> O[任务完成<br/>progress 100% · 日志落库]
-    O -.失败.-> P[Queue 自动重试<br/>最多 3 次 · 5s 间隔]
+    O -.失败.-> P[Pages waitUntil 记录失败<br/>管理员手动重试]
 ```
 
 ---
@@ -272,7 +268,7 @@ flowchart LR
 
 | 依赖 | 版本 | 说明 |
 |---|---|---|
-| Node.js | ≥ 18 | 推荐 20+ |
+| Node.js | ≥ 22 | Wrangler 4 当前运行时要求 |
 | npm | ≥ 9 | |
 | Wrangler | ≥ 4（随项目安装） | Cloudflare CLI |
 | Cloudflare 账号 | 免费即可 | 本地开发无需账号 |
@@ -293,10 +289,7 @@ cd frontend && npm install && cd ..
 npm run dev
 ```
 
-这会同时：
-
-- 启动 `wrangler dev`（默认 `http://localhost:8787`），本地模拟 **D1 / R2 / Queue**
-- 静态资源直接由 Worker 服务 `frontend/dist`，无需单独起 Vite
+这会构建前端并启动 `wrangler pages dev`（脚本会显式覆盖 `ENV=development`）。Pages 静态资源来自 `frontend/dist`，API 由 `functions/api/[[path]].mjs` 转发到 Pages Function；`frontend/public/_redirects` 负责 React Router 深链接回退。
 
 > 无需任何 Cloudflare 账号或云资源即可完整体验：AI 层自动回退到「哈希向量 + 模板化流式回答」，检索链路（混合检索、引用、注入检测）全部真实可用。
 
@@ -308,7 +301,7 @@ npm run dev
 npm run db:seed
 ```
 
-即调用 `POST /api/admin/init-demo`，自动创建：
+即调用带 `X-Shuge-Bootstrap` 令牌的 `POST /api/bootstrap/init-demo`，自动创建：
 
 | 项目 | 内容 |
 |---|---|
@@ -318,11 +311,11 @@ npm run db:seed
 | 文档 ×4 | 三国时代全史 · 武帝纪节选 · 前端工程化实践 · 独立游戏设计札记 |
 | 模型 ×3 | Llama 3.1 8B（默认）· BGE-M3 嵌入 · GPT-5.x（示例未启用） |
 
-文档写入 R2 并投递队列，秒级完成解析 → 分块 → 向量化。
+文档写入 R2 并通过 `waitUntil` 异步处理，完成解析 → 分块 → 向量化。
 
 ### 4️⃣ 打开浏览器
 
-访问 <http://localhost:8787>，用 `demo@shuge.dev` 登录，即可：
+访问 <http://localhost:8788>，用 `demo@shuge.dev` 登录，即可：
 
 - 📖 浏览「三国研究」知识库，查看已完成的文档与 Chunks
 - 💬 打开 AI 对话，选择该知识库提问，例如：
@@ -377,20 +370,21 @@ flowchart TD
 
 ```text
 ai_db/
-├── package.json            # Worker 依赖与脚本（wrangler / hono / fflate / mammoth / pdf-parse）
-├── wrangler.toml           # Cloudflare 配置：D1 / R2 / Queue / Vectorize / Workers AI
+├── package.json            # Pages Functions 依赖与脚本
+├── functions/api/          # Pages Functions API catch-all
+├── wrangler.toml           # Cloudflare Pages 配置：D1 / R2 / Vectorize
 ├── migrations/
 │   └── 0001_init.sql       # D1 全量 Schema（21 张表 + 索引）
-├── worker/                 # 后端（Cloudflare Worker，纯 ESM）
-│   ├── index.mjs           # 入口：Hono 路由、鉴权守卫、SPA 回退、Queue 消费者
+├── worker/                 # 后端业务模块（Pages Function 使用，纯 ESM）
+│   ├── index.mjs           # Hono API 入口与鉴权守卫
 │   ├── auth.mjs            # 用户系统：注册/登录/JWT/刷新/验证码/API Keys
 │   ├── db.mjs              # D1 异步数据访问层（wrap / withTx）
 │   ├── util.mjs            # WebCrypto 工具：JWT、PBKDF2、AES-GCM、限流、审计
 │   ├── parsers.mjs         # 多格式解析器：PDF/DOCX/PPTX/XLSX/EPUB/URL/YouTube/GitHub/RSS
 │   ├── chunker.mjs         # 智能分块：标题层级识别 + 贪心合并 + 重叠
-│   ├── pipeline.mjs        # 文档处理流水线（Queue 消费者）
+│   ├── pipeline.mjs        # 文档处理流水线（Pages waitUntil）
 │   ├── search.mjs          # 混合检索：Vectorize × BM25 → RRF → Rerank
-│   ├── ai.mjs              # AI 层：Workers AI / OpenAI 兼容 / 本地回退 三级策略
+│   ├── ai.mjs              # AI 层：OpenAI-compatible / 本地回退
 │   ├── prompts.mjs         # Prompt 模板 + 版本管理（7 个内置模板）
 │   ├── seed.mjs            # 演示数据初始化（三国/编程/游戏知识库）
 │   └── routes/
@@ -483,15 +477,20 @@ wrangler r2 bucket create shuge-files
 # Vectorize 向量索引（1024 维 · 余弦相似度）
 wrangler vectorize create shuge-chunks --dimensions=1024 --metric=cosine
 
-# Queue 队列（生产环境）
-wrangler queues create shuge-ingest
+# Pages 项目由 Cloudflare Dashboard 创建，项目名需与 `wrangler.toml` 一致
 ```
+
+在 Pages 项目的 Production 环境变量中确认 `ENV=production`；如果前端和 API 使用不同域名，再把前端完整来源（例如 `https://app.example.com`）写入 `ALLOWED_ORIGINS`，多个来源用逗号分隔。同源部署无需额外配置 CORS。
 
 ### 2. 配置密钥
 
 ```bash
 # 生产环境签名/加密密钥（必须设置！）
-wrangler secret put SHUGE_SECRET --env production
+wrangler pages secret put SHUGE_SECRET --project-name shuge
+wrangler pages secret put BOOTSTRAP_TOKEN --project-name shuge
+# 首次初始化使用的管理员与演示账号密码（生产环境必须设置）
+wrangler pages secret put BOOTSTRAP_ADMIN_PASSWORD --project-name shuge
+wrangler pages secret put BOOTSTRAP_DEMO_PASSWORD --project-name shuge
 ```
 
 本地开发可在 `.dev.vars` 中覆盖：
@@ -504,7 +503,7 @@ SHUGE_SECRET=your-local-dev-secret
 
 ```bash
 npm run build:front    # 构建 React SPA 到 frontend/dist
-npm run deploy         # wrangler deploy --env production（自动带上 Worker + Assets）
+npm run deploy         # wrangler pages deploy frontend/dist --project-name shuge
 ```
 
 ### 4. 应用数据库迁移
@@ -517,10 +516,18 @@ npm run db:migrate        # 本地开发 D1 迁移
 ### 5. 初始化演示数据（可选）
 
 ```bash
-curl -s -X POST https://<your-worker>.workers.dev/api/admin/init-demo
+curl -X POST https://<your-pages-domain>/api/bootstrap/init-demo -H "X-Shuge-Bootstrap: <BOOTSTRAP_TOKEN>"
 ```
 
-部署完成后访问你的 Worker 域名即可使用。
+部署完成后访问你的 Pages 域名即可使用。
+
+### 6. 定期清理（可选）
+
+Pages 不提供本项目内置的定时 Worker；可在外部 CI / cron 中定期执行管理员清理接口：
+
+```bash
+SHUGE_API_URL=https://<your-pages-domain> SHUGE_ADMIN_TOKEN=<管理员 JWT 或 sg_ API Key> npm run cron:cleanup
+```
 
 ---
 
@@ -533,11 +540,11 @@ curl -s -X POST https://<your-worker>.workers.dev/api/admin/init-demo
 | 密钥存储 | 外部模型 API Key 使用 AES-GCM（密钥派生自 SHUGE_SECRET）加密落库 |
 | 提示词注入 | 中文/英文注入特征正则库 + 检索结果二次检测 + 上下文隔离标签 |
 | 越权防护 | 知识库成员三级角色校验、管理员守卫、资源归属校验 |
-| 限流 | 内存令牌桶：auth 20/min、api 300/min、upload 20/min |
+| 限流 | D1 原子计数：auth 20/min、api 300/min、upload 20/min |
 | 审计 | 登录/注册/上传/删除/用户管理等关键操作全量写审计日志 |
 | 前端 Token | localStorage 存取 + 401 自动刷新重放 + 会话过期强制登出 |
 
-> ⚠️ 生产部署**必须**设置 `SHUGE_SECRET`，否则使用内置演示密钥 `shuge-demo-secret-change-in-production`。
+> ⚠️ 生产部署**必须**设置 `SHUGE_SECRET`、`BOOTSTRAP_TOKEN`、`BOOTSTRAP_ADMIN_PASSWORD` 与 `BOOTSTRAP_DEMO_PASSWORD`。
 
 ---
 
@@ -545,11 +552,11 @@ curl -s -X POST https://<your-worker>.workers.dev/api/admin/init-demo
 
 ### Q1：本地开发时 AI 回答是模板式的，不是真 AI？
 
-正常现象。本地没有绑定 Workers AI，系统自动回退到「哈希向量 + 抽取式模板回答」以保证全链路可跑。部署后绑定 AI 即获得完整生成式回答；也可以在管理后台 → 模型管理里配置 OpenAI/DeepSeek 兼容接口（含 Base URL 与 API Key），本地即可使用真实模型。
+正常现象。未配置外部模型时自动回退到「哈希向量 + 抽取式模板回答」；在管理后台配置 OpenAI/DeepSeek 兼容接口（含 Base URL 与 API Key）后即可使用真实模型。
 
 ### Q2：文档一直停在「排队中 / 处理中」？
 
-本地 `wrangler dev` 的 Queue 是本地模拟的，正常情况下秒级消费。若卡住，查看文档详情的「任务日志」页签；也可在管理后台 → 任务队列中对失败任务一键重试。
+Pages 版本使用 `waitUntil` 执行文档处理；若任务失败，查看文档详情的「任务日志」页签，并在管理后台 → 任务队列中手动重试。
 
 ### Q3：`.doc` 文件传不了？
 
@@ -565,17 +572,17 @@ wrangler d1 execute shuge --command "DELETE FROM users"
 
 ### Q5：向量维度为什么是 1024？
 
-生产 Embedding 使用 Workers AI 的 `@cf/baai/bge-m3`，输出 1024 维，与 `wrangler vectorize create --dimensions=1024` 对应；本地回退的哈希向量为 384 维，仅在 D1 内计算余弦，不影响生产。
+Pages 版本默认使用 1024 维本地哈希向量；如果配置外部 embedding API，必须返回 1024 维向量并与 Vectorize 索引保持一致。
 
 ### Q6：如何给团队开通账号？
 
-注册用户即可使用（首用户自动成为 admin）。知识库所有者可在「成员管理」中通过邮箱添加成员并分配 `viewer` / `editor` 角色。
+注册用户即可使用；首次初始化需通过 `BOOTSTRAP_TOKEN` 创建管理员，后续用户默认是普通用户。知识库所有者可在「成员管理」中通过邮箱添加成员并分配 `viewer` / `editor` 角色。
 
 ---
 
 ## 🗺️ 路线图
 
-- [ ] 图片 OCR（Workers AI Vision）
+- [ ] 图片 OCR（外部 OCR API）
 - [ ] 文档增量更新（版本对比 + 差异索引）
 - [ ] 知识库公开分享（`visibility = public`）
 - [ ] 检索结果分页与筛选

@@ -1,8 +1,6 @@
-// AI 层（Cloudflare 版）：Workers AI / OpenAI 兼容 / 本地回退三级策略
-// - 生产：env.AI（Workers AI embedding + chat 流式）+ env.VECTOR（Vectorize）
-// - 已配置 ai_models（OpenAI/DeepSeek…）：走兼容接口
-// - 本地开发无绑定时：哈希向量 + 模板流式，保证全链路可跑
-import { estimateTokens, uid, safeJson } from './util.mjs';
+// AI 层（Cloudflare Pages 版）：OpenAI-compatible API / 本地回退
+// 未配置外部模型时使用可解释的本地回退。
+import { estimateTokens, uid } from './util.mjs';
 import { encryptText, decryptText } from './util.mjs';
 export { encryptText, decryptText };
 
@@ -22,12 +20,12 @@ export async function getChatModel(db, id) {
   }
   return db.one(`SELECT * FROM ai_models WHERE kind='chat' AND is_active=1 ORDER BY is_default DESC, created_at LIMIT 1`);
 }
-export function isOpenAIConfiguredSecret(model, secret) {
-  return model && model.provider !== 'workers-ai' && !!model.api_key_enc; // 解密在用时进行
+export function isOpenAIConfiguredSecret(model) {
+  return model && model.provider !== 'demo' && !!model.api_key_enc; // 解密在用时进行
 }
 
-// ---------- Embedding ----------
-const DIM = 384;
+// ---------- Embedding (本地哈希向量，维度与生产 bge-m3 对齐：1024，回退用) ----------
+const DIM = 1024;
 export function tokenize(text = '') {
   const toks = [];
   toks.push(...(text.toLowerCase().match(/[a-z0-9_]{2,}/g) || []));
@@ -51,33 +49,45 @@ export function embedLocal(text) {
   for (let i = 0; i < DIM; i++) vec[i] /= n;
   return vec;
 }
+function truncateByTokens(text, maxTokens = 3800) {
+  if (estimateTokens(text) <= maxTokens) return text;
+  // 按句截断
+  const sents = text.split(/(?<=[。！？!?])|\n+/);
+  let out = '';
+  for (const s of sents) {
+    if (estimateTokens(out + s) > maxTokens) break;
+    out += s;
+  }
+  return out || text.slice(0, maxTokens * 2);
+}
 export const vecToBlob = (v) => new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
 export const blobToVec = (b) => new Float32Array((b instanceof Uint8Array ? b : new Uint8Array(b)).buffer.slice(0));
 
-const WAI_EMBED_MODEL = '@cf/baai/bge-m3';
 export async function embedText(env, db, text, model, ctx = {}) {
   const t0 = Date.now();
-  if (model?.provider === 'workers-ai') {
-    if (!env.AI) return embedLocal(text); // 本地开发回退
-    const out = await env.AI.run(WAI_EMBED_MODEL, { text: text.slice(0, 4000) });
-    logUsage(db, { ...ctx, model_id: model.id, kind: 'embedding', input_tokens: estimateTokens(text), output_tokens: 0, latency_ms: Date.now() - t0 });
-    return new Float32Array(out.data);
-  }
-  if (model && model.provider !== 'workers-ai' && model.api_key_enc) {
-    const key = await decryptText(model.api_key_enc, env.SHUGE_SECRET);
-    if (key) {
-      const base = (model.base_url || 'https://api.openai.com/v1').replace(/\/$/, '');
-      const res = await fetch(`${base}/embeddings`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-        body: JSON.stringify({ model: model.model_name, input: text.slice(0, 8000) }),
-      });
-      if (!res.ok) throw new Error(`Embedding API 错误：HTTP ${res.status}`);
-      const data = await res.json();
-      logUsage(db, { ...ctx, model_id: model.id, kind: 'embedding', input_tokens: data.usage?.prompt_tokens || estimateTokens(text), output_tokens: 0, latency_ms: Date.now() - t0 });
-      return new Float32Array(data.data[0].embedding);
+  const cleanText = truncateByTokens(text, 3800);
+  if (model && model.provider !== 'demo' && model.api_key_enc) {
+    try {
+      const key = await decryptText(model.api_key_enc, env.SHUGE_SECRET || env.SHUGE_SECRET);
+      if (key) {
+        const base = (model.base_url || 'https://api.openai.com/v1').replace(/\/$/, '');
+        const res = await fetch(`${base}/embeddings`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+          body: JSON.stringify({ model: model.model_name, input: truncateByTokens(text, 7500) }),
+          signal: AbortSignal.timeout(20000),
+        });
+        if (!res.ok) throw new Error(`Embedding API 错误：HTTP ${res.status}`);
+        const data = await res.json();
+        logUsage(db, { ...ctx, model_id: model.id, kind: 'embedding', input_tokens: data.usage?.prompt_tokens || estimateTokens(cleanText), output_tokens: 0, latency_ms: Date.now() - t0 }).catch(() => {});
+        const embedding = data.data?.[0]?.embedding;
+        if (!Array.isArray(embedding) || embedding.length !== DIM) throw new Error(`Embedding 维度必须为 ${DIM}`);
+        return new Float32Array(embedding);
+      }
+    } catch (e) {
+      console.warn('[embed] external failed, fallback to local', e.message);
     }
   }
-  return embedLocal(text); // 回退
+  return embedLocal(cleanText); // 回退
 }
 
 // ---------- Chat 流式 ----------
@@ -117,30 +127,22 @@ async function* streamOpenAI(env, model, messages, opts = {}) {
       } catch { /* skip */ }
     }
   }
+  buf += decode.decode();
+  const tail = buf.trim();
+  if (tail.startsWith('data:')) {
+    const payload = tail.slice(5).trim();
+    if (payload && payload !== '[DONE]') {
+      try {
+        const j = JSON.parse(payload);
+        const delta = j.choices?.[0]?.delta?.content || '';
+        if (j.usage) { pTok = j.usage.prompt_tokens; cTok = j.usage.completion_tokens; }
+        if (delta) { text += delta; yield delta; }
+      } catch { /* ignore incomplete trailing frame */ }
+    }
+  }
   logUsage(opts.db, { ...opts.ctx, model_id: model.id, kind: 'chat',
     input_tokens: pTok || estimateTokens(messages.map(m => m.content).join('\n')),
     output_tokens: cTok || estimateTokens(text), latency_ms: Date.now() - t0 });
-}
-
-async function* streamWorkersAI(env, model, messages, opts = {}) {
-  const t0 = Date.now();
-  const stream = await env.AI.run(model.model_name, { messages, stream: true, temperature: opts.temperature ?? model.temperature, max_tokens: opts.max_tokens ?? model.max_tokens });
-  let text = '';
-  const reader = stream.getReader();
-  const decode = new TextDecoder();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const chunk = decode.decode(value, { stream: true });
-    try {
-      const j = JSON.parse(chunk);
-      const delta = j.response || '';
-      if (delta) { text += delta; yield delta; }
-    } catch { /* partial */ }
-  }
-  logUsage(opts.db, { ...opts.ctx, model_id: model.id, kind: 'chat',
-    input_tokens: estimateTokens(messages.map(m => m.content).join('\n')),
-    output_tokens: estimateTokens(text), latency_ms: Date.now() - t0 });
 }
 
 // ---------- 本地回退：模板化流式 ----------
@@ -235,23 +237,19 @@ function extractiveAnswer(question, sources) {
     const loc = [s.page ? `第 ${s.page} 页` : '', s.title_path].filter(Boolean).join('，');
     return `${i + 1}. ${lead.slice(0, 180)}${loc ? `（${loc}）` : ''} [${s.rank || i + 1}]`;
   });
-  return `根据知识库检索到的 ${sources.length} 条相关资料，关于「${question.slice(0, 50)}」的综合分析如下：\n\n**核心结论**\n${synthesis}。\n\n**资料依据**\n${points.join('\n')}\n\n> 本地回退模式（未绑定 Workers AI / 未配置模型）。部署到 Cloudflare 并绑定 AI 后，将获得完整生成式回答。`;
+  return `根据知识库检索到的 ${sources.length} 条相关资料，关于「${question.slice(0, 50)}」的综合分析如下：\n\n**核心结论**\n${synthesis}。\n\n**资料依据**\n${points.join('\n')}\n\n> 当前为本地回退模式。配置 OpenAI-compatible 模型后可获得生成式回答。`;
 }
 
 export async function* streamChat(env, { db, model, messages, temperature, sources, question, mode, ctx }) {
-  // 优先级：已配置外部模型 > workers-ai 绑定 > 本地回退
-  if (model && model.provider !== 'workers-ai' && model.api_key_enc && await decryptText(model.api_key_enc, env.SHUGE_SECRET)) {
+  // 优先级：已配置外部模型 > 本地回退
+  if (model && model.provider !== 'demo' && model.api_key_enc && await decryptText(model.api_key_enc, env.SHUGE_SECRET)) {
     yield* streamOpenAI(env, model, messages, { temperature, db, ctx });
-    return;
-  }
-  if (model?.provider === 'workers-ai' && env.AI) {
-    yield* streamWorkersAI(env, model, messages, { temperature, db, ctx });
     return;
   }
   await sleep(250);
   let text;
   if (mode === 'plain') {
-    text = `（本地回退）当前未绑定 Workers AI 或外部模型。\n\n你的问题是：「${question?.slice(0, 80)}」\n\n部署到 Cloudflare 后，管理后台 → 模型管理 启用 Workers AI（@cf/meta/llama-3.1-8b-instruct），或配置 OpenAI/DeepSeek 兼容接口即可获得完整生成式回答。\n\n演示模式下，知识库模式（RAG）仍可体验检索、引用与流式输出全链路。`;
+    text = `（本地回退）当前未配置外部模型。\n\n你的问题是：「${question?.slice(0, 80)}」\n\n在管理后台配置 OpenAI-compatible、DeepSeek 或其他兼容接口即可获得生成式回答。\n\n演示模式下，知识库检索、引用与流式输出仍可使用。`;
   } else if (!sources?.length) {
     text = `知识库中暂未检索到与「${question?.slice(0, 50)}」足够相关的内容。\n\n可能的原因：\n1. 相关文档尚未入库\n2. 提问方式与文档措辞差异较大\n3. 可切换「混合模式」由模型兜底作答`;
   } else {
@@ -262,15 +260,13 @@ export async function* streamChat(env, { db, model, messages, temperature, sourc
 
 // ---------- 摘要 ----------
 export async function summarize(env, db, text, model, ctx = {}) {
-  if (model?.provider === 'workers-ai' && env.AI) {
-    const out = await env.AI.run(model.model_name, {
-      messages: [
-        { role: 'system', content: '你是文档摘要助手，输出 200 字以内的中文摘要，只输出摘要本身。' },
-        { role: 'user', content: text.slice(0, 6000) },
-      ],
-    });
-    logUsage(db, { ...ctx, model_id: model.id, kind: 'chat', input_tokens: estimateTokens(text.slice(0, 6000)), output_tokens: estimateTokens(out.response || ''), latency_ms: 0 });
-    return out.response || '';
+  if (model && model.provider !== 'demo' && model.api_key_enc && await decryptText(model.api_key_enc, env.SHUGE_SECRET)) {
+    const chunks = [];
+    for await (const delta of streamOpenAI(env, model, [
+      { role: 'system', content: '你是文档摘要助手，输出 200 字以内的中文摘要，只输出摘要本身。' },
+      { role: 'user', content: text.slice(0, 6000) },
+    ], { db, ctx, max_tokens: 400 })) chunks.push(delta);
+    return chunks.join('').slice(0, 800);
   }
   const sentences = text.split(/(?<=[。！？!?])/).filter(s => s.trim().length > 15);
   const freq = new Map();
@@ -291,9 +287,14 @@ export async function logUsage(db, { user_id = '', kb_id = '', conversation_id =
       input_tokens, output_tokens, total_tokens: input_tokens + output_tokens, cost_usd: cost,
       latency_ms, status, error, created_at: now() });
     const date = now().slice(0, 10);
-    const row = await db.one(`SELECT * FROM ai_usage WHERE date=? AND user_id=? AND model_id=? AND kind=?`, date, user_id || '', model_id || '', kind);
-    if (row) await db.run(`UPDATE ai_usage SET requests=requests+1, input_tokens=input_tokens+?, output_tokens=output_tokens+?, cost_usd=cost_usd+? WHERE id=?`,
-      input_tokens, output_tokens, cost, row.id);
-    else await db.insert('ai_usage', { id: uid('uad'), date, user_id: user_id || '', model_id: model_id || '', kind, requests: 1, input_tokens, output_tokens, cost_usd: cost });
+    await db.run(`
+      INSERT INTO ai_usage (id, date, user_id, model_id, kind, requests, input_tokens, output_tokens, cost_usd)
+      VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
+      ON CONFLICT(date, user_id, model_id, kind) DO UPDATE SET
+        requests = requests + 1,
+        input_tokens = input_tokens + excluded.input_tokens,
+        output_tokens = output_tokens + excluded.output_tokens,
+        cost_usd = cost_usd + excluded.cost_usd
+    `, uid('uad'), date, user_id || '', model_id || '', kind, input_tokens, output_tokens, cost);
   } catch (e) { console.error('[usage]', e.message); }
 }

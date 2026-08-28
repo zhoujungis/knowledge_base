@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useLocation, useParams } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { Activity, BarChart3, BookOpenText, Bot, Boxes, Check, Coins, Cpu, FileText, Plug, Plus, RotateCw, ScrollText, ShieldAlert, Users, Wrench, X } from 'lucide-react';
 import { api, fmtBytes, fmtDate, fmtDateFull, fmtNum } from '../lib/api.jsx';
 import { Badge, BarChart, Button, Card, Empty, Field, Modal, Progress, Spinner, StatCard, StatusBadge, inputCls, useToast } from '../lib/ui.jsx';
@@ -10,12 +10,16 @@ const TABS = [
   ['logs', '审计日志', ScrollText], ['models', '模型管理', Bot], ['prompts', 'Prompt 管理', Cpu],
 ];
 
+function LoadError({ message, onRetry }) {
+  return <Card className="text-center"><div className="text-sm text-cinnabar mb-3" role="alert">{message}</div><Button variant="outline" onClick={onRetry}>重试</Button></Card>;
+}
+
 export default function Admin() {
   const loc = useLocation();
   const tab = loc.pathname.split('/admin/')[1]?.split('/')[0] || 'overview';
   return (
     <div className="h-full flex flex-col">
-      <div className="border-b border-line bg-paper-card/70 px-6 pt-5 night-">
+      <div className="border-b border-line bg-paper-card/70 px-6 pt-5">
         <div className="max-w-7xl mx-auto">
           <div className="font-mono text-[11px] text-ink-faint tracking-[0.2em] mb-1">ADMIN CONSOLE · 管理后台</div>
           <h1 className="font-display font-black text-[22px] flex items-center gap-2"><ShieldAlert size={20} className="text-cinnabar" />系统管理</h1>
@@ -48,8 +52,13 @@ export default function Admin() {
 /* ================= 总览 ================= */
 function Overview() {
   const [d, setD] = useState(null);
-  const load = useCallback(() => api('/admin/dashboard').then(setD).catch(() => {}), []);
+  const [error, setError] = useState('');
+  const load = useCallback(() => {
+    setError('');
+    return api('/admin/dashboard').then(setD).catch(e => setError(e.message || '概览加载失败'));
+  }, []);
   useEffect(() => { load(); const t = setInterval(load, 5000); return () => clearInterval(t); }, [load]);
+  if (error && !d) return <LoadError message={error} onRetry={load} />;
   if (!d) return <Spinner />;
   const s = d.stats;
   return (
@@ -99,11 +108,13 @@ function UsersTab() {
   const toast = useToast();
   const [list, setList] = useState(null);
   const [q, setQ] = useState('');
-  const load = () => api(`/admin/users${q ? `?q=${encodeURIComponent(q)}` : ''}`).then(d => setList(d.list)).catch(() => {});
-  useEffect(() => { load(); }, [q]); // eslint-disable-line
+  const [error, setError] = useState('');
+  const load = () => { setError(''); return api(`/admin/users${q ? `?q=${encodeURIComponent(q)}` : ''}`).then(d => setList(d.list)).catch(e => setError(e.message || '用户加载失败')); };
+  useEffect(() => { load(); }, [q]);
   const act = async (u, patch) => {
     try { await api(`/admin/users/${u.id}`, { method: 'PUT', body: patch }); toast('已更新', 'success'); load(); } catch (e) { toast(e.message, 'error'); }
   };
+  if (error && !list) return <LoadError message={error} onRetry={load} />;
   if (!list) return <Spinner />;
   return (
     <div>
@@ -111,7 +122,7 @@ function UsersTab() {
         <input className={`${inputCls} !w-64`} placeholder="搜索邮箱 / 姓名…" value={q} onChange={e => setQ(e.target.value)} />
         <span className="text-[12px] text-ink-faint">{list.length} 位用户</span>
       </div>
-      <Card pad={false}>
+      <Card pad={false} className="overflow-x-auto">
         <table className="w-full text-[12.5px]">
           <thead><tr className="text-left text-[11px] text-ink-faint border-b border-line">
             {['用户', '角色', '状态', '邮箱验证', '知识库', 'AI 请求', '注册时间', '操作'].map(h => <th key={h} className="px-4 py-2.5 font-medium">{h}</th>)}
@@ -147,10 +158,13 @@ function UsersTab() {
 /* ================= 知识库 ================= */
 function KbTab() {
   const [list, setList] = useState(null);
-  useEffect(() => { api('/admin/knowledge').then(d => setList(d.list)).catch(() => {}); }, []);
+  const [error, setError] = useState('');
+  const load = () => { setError(''); return api('/admin/knowledge').then(d => setList(d.list)).catch(e => setError(e.message || '知识库加载失败')); };
+  useEffect(() => { load(); }, []);
+  if (error && !list) return <LoadError message={error} onRetry={load} />;
   if (!list) return <Spinner />;
   return (
-    <Card pad={false}>
+    <Card pad={false} className="overflow-x-auto">
       <table className="w-full text-[12.5px]">
         <thead><tr className="text-left text-[11px] text-ink-faint border-b border-line">
           {['知识库', '所有者', '文档', 'Chunks', '问答次数', '创建时间'].map(h => <th key={h} className="px-4 py-2.5 font-medium">{h}</th>)}
@@ -176,7 +190,10 @@ function KbTab() {
 function DocsTab() {
   const [list, setList] = useState(null);
   const [filter, setFilter] = useState('');
-  useEffect(() => { api(`/admin/documents${filter ? `?status=${filter}` : ''}`).then(d => setList(d.list)).catch(() => {}); }, [filter]);
+  const [error, setError] = useState('');
+  const load = () => { setError(''); return api(`/admin/documents${filter ? `?status=${filter}` : ''}`).then(d => setList(d.list)).catch(e => setError(e.message || '文档加载失败')); };
+  useEffect(() => { load(); }, [filter]);
+  if (error && !list) return <LoadError message={error} onRetry={load} />;
   if (!list) return <Spinner />;
   return (
     <div>
@@ -185,7 +202,7 @@ function DocsTab() {
           <button key={v} onClick={() => setFilter(v)} className={`px-3 py-1.5 rounded-md text-[12px] border ${filter === v ? 'bg-ink text-paper border-ink' : 'bg-paper-card border-line text-ink-soft'}`}>{l}</button>
         ))}
       </div>
-      <Card pad={false}>
+      <Card pad={false} className="overflow-x-auto">
         <table className="w-full text-[12.5px]">
           <thead><tr className="text-left text-[11px] text-ink-faint border-b border-line">
             {['文档', '知识库', '上报者', '状态', 'Chunks', '大小', '时间'].map(h => <th key={h} className="px-4 py-2.5 font-medium">{h}</th>)}
@@ -213,11 +230,13 @@ function TasksTab() {
   const toast = useToast();
   const [list, setList] = useState(null);
   const [filter, setFilter] = useState('');
-  const load = useCallback(() => api(`/admin/tasks${filter ? `?status=${filter}` : ''}`).then(d => setList(d.list)).catch(() => {}), [filter]);
+  const [error, setError] = useState('');
+  const load = useCallback(() => { setError(''); return api(`/admin/tasks${filter ? `?status=${filter}` : ''}`).then(d => setList(d.list)).catch(e => setError(e.message || '任务加载失败')); }, [filter]);
   useEffect(() => { load(); const t = setInterval(load, 3000); return () => clearInterval(t); }, [load]);
   const retry = async (t) => {
     try { await api(`/admin/tasks/${t.id}/retry`, { method: 'POST' }); toast('已重新入队', 'success'); load(); } catch (e) { toast(e.message, 'error'); }
   };
+  if (error && !list) return <LoadError message={error} onRetry={load} />;
   if (!list) return <Spinner />;
   return (
     <div>
@@ -257,7 +276,10 @@ function TasksTab() {
 function UsageTab() {
   const [days, setDays] = useState(14);
   const [d, setD] = useState(null);
-  useEffect(() => { api(`/admin/ai-usage?days=${days}`).then(setD).catch(() => {}); }, [days]);
+  const [error, setError] = useState('');
+  const load = () => { setError(''); return api(`/admin/ai-usage?days=${days}`).then(setD).catch(e => setError(e.message || '用量加载失败')); };
+  useEffect(() => { load(); }, [days]);
+  if (error && !d) return <LoadError message={error} onRetry={load} />;
   if (!d) return <Spinner />;
   return (
     <div className="space-y-4">
@@ -312,7 +334,10 @@ function UsageTab() {
 /* ================= 日志 ================= */
 function LogsTab() {
   const [list, setList] = useState(null);
-  useEffect(() => { api('/admin/logs?limit=200').then(d => setList(d.list)).catch(() => {}); }, []);
+  const [error, setError] = useState('');
+  const load = () => { setError(''); return api('/admin/logs?limit=200').then(d => setList(d.list)).catch(e => setError(e.message || '日志加载失败')); };
+  useEffect(() => { load(); }, []);
+  if (error && !list) return <LoadError message={error} onRetry={load} />;
   if (!list) return <Spinner />;
   return (
     <Card pad={false}>
@@ -340,9 +365,10 @@ const PROVIDERS = [['demo', '内置演示'], ['openai', 'OpenAI'], ['deepseek', 
 function ModelsTab() {
   const toast = useToast();
   const [list, setList] = useState(null);
+  const [error, setError] = useState('');
   const [editing, setEditing] = useState(null); // null | {} | model
-  const load = () => api('/manage/models').then(d => setList(d.list)).catch(() => {});
-  useEffect(() => { load(); }, []); // eslint-disable-line
+  const load = () => api('/manage/models').then(d => { setError(''); setList(d.list); }).catch(e => setError(e.message || '模型加载失败'));
+  useEffect(() => { load(); }, []);
 
   const save = async (form) => {
     try {
@@ -352,20 +378,19 @@ function ModelsTab() {
     } catch (e) { toast(e.message, 'error'); }
   };
   const test = async (m) => {
-    toast('正在测试连接…');
-    const d = await api(`/manage/models/${m.id}/test`, { method: 'POST' });
-    toast(d.message, d.ok ? 'success' : 'error');
+    try { toast('正在测试连接…'); const d = await api(`/manage/models/${m.id}/test`, { method: 'POST' }); toast(d.message, d.ok ? 'success' : 'error'); }
+    catch (e) { toast(e.message, 'error'); }
   };
   const del = async (m) => {
     if (!window.confirm(`删除模型「${m.name}」？`)) return;
-    await api(`/manage/models/${m.id}`, { method: 'DELETE' }); load();
+    try { await api(`/manage/models/${m.id}`, { method: 'DELETE' }); load(); } catch (e) { toast(e.message, 'error'); }
   };
-  const setDefault = async (m) => { await api(`/manage/models/${m.id}`, { method: 'PUT', body: { is_default: true } }); toast('已设为默认', 'success'); load(); };
+  const setDefault = async (m) => { try { await api(`/manage/models/${m.id}`, { method: 'PUT', body: { is_default: true } }); toast('已设为默认', 'success'); load(); } catch (e) { toast(e.message, 'error'); } };
 
-  if (!list) return <Spinner />;
+  if (!list) return error ? <Card className="text-center"><div className="text-sm text-cinnabar mb-3">{error}</div><Button variant="outline" onClick={load}>重试</Button></Card> : <Spinner />;
   return (
     <div>
-      <div className="flex justify-between items-center mb-4">
+      <div className="flex flex-col gap-3 sm:flex-row sm:justify-between sm:items-center mb-4">
         <p className="text-[12.5px] text-ink-soft">配置对话 / 嵌入模型。未填 API Key 时自动回落到内置演示实现。</p>
         <Button size="sm" icon={Plus} onClick={() => setEditing({ kind: 'chat', provider: 'openai', base_url: 'https://api.openai.com/v1' })}>添加模型</Button>
       </div>
@@ -389,7 +414,7 @@ function ModelsTab() {
               <Button size="xs" variant="outline" icon={Plug} onClick={() => test(m)}>测试连接</Button>
               <Button size="xs" variant="outline" onClick={() => setEditing(m)}>编辑</Button>
               {!m.is_default && m.is_active ? <Button size="xs" variant="ghost" onClick={() => setDefault(m)}>设为默认</Button> : null}
-              <Button size="xs" variant="ghost" onClick={() => api(`/manage/models/${m.id}`, { method: 'PUT', body: { is_active: !m.is_active } }).then(load)}>{m.is_active ? '停用' : '启用'}</Button>
+              <Button size="xs" variant="ghost" onClick={async () => { try { await api(`/manage/models/${m.id}`, { method: 'PUT', body: { is_active: !m.is_active } }); load(); } catch (e) { toast(e.message, 'error'); } }}>{m.is_active ? '停用' : '启用'}</Button>
               <Button size="xs" variant="danger" onClick={() => del(m)}>删除</Button>
             </div>
           </Card>
@@ -405,7 +430,7 @@ function ModelModal({ model, onClose, onSave }) {
   const set = (k, v) => setF(x => ({ ...x, [k]: v }));
   return (
     <Modal open onClose={onClose} title={model.id ? '编辑模型' : '添加模型'} width="max-w-xl">
-      <div className="grid grid-cols-2 gap-3.5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
         <Field label="显示名称"><input className={inputCls} value={f.name || ''} onChange={e => set('name', e.target.value)} /></Field>
         <Field label="类型">
           <select className={inputCls} value={f.kind} onChange={e => set('kind', e.target.value)}>
@@ -439,11 +464,12 @@ function ModelModal({ model, onClose, onSave }) {
 function PromptsTab() {
   const toast = useToast();
   const [list, setList] = useState(null);
+  const [error, setError] = useState('');
   const [sel, setSel] = useState(null);
   const [draft, setDraft] = useState('');
   const [versions, setVersions] = useState([]);
-  const load = () => api('/manage/prompts').then(d => setList(d.list)).catch(() => {});
-  useEffect(() => { load(); }, []); // eslint-disable-line
+  const load = () => { setError(''); return api('/manage/prompts').then(d => setList(d.list)).catch(e => setError(e.message || 'Prompt 加载失败')); };
+  useEffect(() => { load(); }, []);
   const open = async (p) => {
     setSel(p); setDraft(p.content);
     api(`/manage/prompts/${p.id}/versions`).then(d => setVersions(d.versions)).catch(() => {});
@@ -452,6 +478,7 @@ function PromptsTab() {
     try { await api(`/manage/prompts/${sel.id}`, { method: 'PUT', body: { content: draft } }); toast('已保存为新版本', 'success'); open(sel); load(); }
     catch (e) { toast(e.message, 'error'); }
   };
+  if (error && !list) return <LoadError message={error} onRetry={load} />;
   if (!list) return <Spinner />;
   return (
     <div className="grid md:grid-cols-[280px_1fr] gap-4">

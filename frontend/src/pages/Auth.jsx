@@ -53,7 +53,6 @@ export default function AuthPage({ mode }) {
     <div className="h-full flex">
       {/* 品牌区 */}
       <div className="hidden lg:flex w-[42%] night-bg text-paper flex-col justify-between p-10 relative overflow-hidden">
-        <div className="absolute -right-24 -top-24 w-80 h-80 rounded-full bg-cinnabar/12 blur-3xl" />
         <div className="flex items-center gap-3">
           <div className="seal text-base font-black px-1.5 py-2">書閣</div>
           <div className="font-mono text-[10px] tracking-[0.25em] text-[#8d8168]">SHUGE KNOWLEDGE ENGINE · v2.0</div>
@@ -71,7 +70,7 @@ export default function AuthPage({ mode }) {
             ))}
           </div>
         </div>
-        <div className="text-[11px] text-[#6f6550] font-mono">© 2026 SHUGE · 演示环境 · admin@shuge.dev / admin12345</div>
+        <div className="text-[11px] text-[#6f6550] font-mono">© 2026 SHUGE · Cloudflare Pages</div>
       </div>
 
       {/* 表单区 */}
@@ -101,7 +100,7 @@ export default function AuthPage({ mode }) {
               <Field label="验证码">
                 <div className="relative">
                   <ShieldCheck size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-ink-faint" />
-                  <input className={`${inputCls} pl-9 font-mono`} placeholder="6 位数字验证码" value={form.code} onChange={set('code')} />
+                  <input className={`${inputCls} pl-9 font-mono`} inputMode="numeric" pattern="[0-9]{6}" maxLength={6} placeholder="6 位数字验证码" value={form.code} onChange={set('code')} />
                 </div>
               </Field>
             )}
@@ -129,9 +128,9 @@ export default function AuthPage({ mode }) {
             )}
           </div>
 
-          {step === 'login' && (
+          {step === 'login' && import.meta.env.DEV && (
             <div className="mt-8 rounded-lg border border-dashed border-line bg-paper-card/60 p-3.5">
-              <div className="text-[11px] text-ink-faint mb-2 font-mono tracking-wide">DEMO ACCOUNTS · 一键体验</div>
+              <div className="text-[11px] text-ink-faint mb-2 font-mono tracking-wide">DEMO ACCOUNTS · 一键体验（仅开发环境）</div>
               <div className="flex gap-2">
                 <Button variant="outline" size="sm" className="flex-1" onClick={() => quick('demo@shuge.dev', 'demo12345')} disabled={busy}>普通用户</Button>
                 <Button variant="ink" size="sm" className="flex-1" onClick={() => quick('admin@shuge.dev', 'admin12345')} disabled={busy}>管理员</Button>

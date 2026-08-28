@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Camera, KeyRound, Mail, Send, ShieldCheck, Trash2 } from 'lucide-react';
-import { api, fmtDateFull } from '../lib/api.jsx';
+import { Camera, KeyRound, Mail, ShieldCheck, Trash2 } from 'lucide-react';
+import { api, fmtDateFull, logoutLocal } from '../lib/api.jsx';
 import { useAuth } from '../lib/auth.jsx';
 import { Avatar, Badge, Button, Card, Field, inputCls, useToast } from '../lib/ui.jsx';
 
@@ -24,6 +24,7 @@ export default function Profile() {
     const f = e.target.files[0];
     if (!f) return;
     const img = new Image();
+    const objectUrl = URL.createObjectURL(f);
     img.onload = () => {
       const size = 160, canvas = document.createElement('canvas');
       canvas.width = size; canvas.height = size;
@@ -31,8 +32,10 @@ export default function Profile() {
       const m = Math.min(img.width, img.height);
       ctx.drawImage(img, (img.width - m) / 2, (img.height - m) / 2, m, m, 0, 0, size, size);
       setAvatar(canvas.toDataURL('image/jpeg', 0.85));
+      URL.revokeObjectURL(objectUrl);
     };
-    img.src = URL.createObjectURL(f);
+    img.onerror = () => URL.revokeObjectURL(objectUrl);
+    img.src = objectUrl;
     e.target.value = '';
   };
 
@@ -41,7 +44,7 @@ export default function Profile() {
     catch (e) { toast(e.message, 'error'); }
   };
   const changePw = async () => {
-    try { await api('/auth/change-password', { method: 'POST', body: { old_password: pw.old, new_password: pw.next } }); toast('密码已修改，其他会话已注销', 'success'); setPw({ old: '', next: '' }); }
+      try { await api('/auth/change-password', { method: 'POST', body: { old_password: pw.old, new_password: pw.next } }); toast('密码已修改，请重新登录', 'success'); setPw({ old: '', next: '' }); logoutLocal(); setUser(null); }
     catch (e) { toast(e.message, 'error'); }
   };
   const verify = async () => {
@@ -52,7 +55,7 @@ export default function Profile() {
     try { const d = await api('/auth/api-keys', { method: 'POST', body: { name: 'default' } }); setNewKey(d.key); loadKeys(); }
     catch (e) { toast(e.message, 'error'); }
   };
-  const revokeKey = async (id) => { await api(`/auth/api-keys/${id}`, { method: 'DELETE' }); loadKeys(); };
+  const revokeKey = async (id) => { try { await api(`/auth/api-keys/${id}`, { method: 'DELETE' }); loadKeys(); } catch (e) { toast(e.message, 'error'); } };
 
   return (
     <div className="h-full overflow-y-auto">
@@ -64,7 +67,7 @@ export default function Profile() {
           {/* 基本资料 */}
           <Card className="space-y-4">
             <div className="flex items-center gap-4">
-              <div className="relative group cursor-pointer" onClick={() => fileRef.current?.click()}>
+              <div role="button" tabIndex={0} aria-label="更换头像" className="relative group cursor-pointer rounded-full" onClick={() => fileRef.current?.click()} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileRef.current?.click(); } }}>
                 <Avatar name={prof.name || user.email} src={avatar} size={64} />
                 <div className="absolute inset-0 rounded-full bg-night/50 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"><Camera size={16} className="text-white" /></div>
                 <input ref={fileRef} type="file" hidden accept="image/*" onChange={pickAvatar} />
@@ -77,7 +80,7 @@ export default function Profile() {
                 </div>
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <Field label="称呼"><input className={inputCls} value={prof.name} onChange={e => setProf(p => ({ ...p, name: e.target.value }))} /></Field>
               <Field label="头衔"><input className={inputCls} placeholder="如：历史研究员" value={prof.title} onChange={e => setProf(p => ({ ...p, title: e.target.value }))} /></Field>
             </div>
@@ -94,14 +97,14 @@ export default function Profile() {
                 <div className="flex gap-2">
                   <input className={`${inputCls} font-mono`} placeholder="6 位验证码" value={code} onChange={e => setCode(e.target.value)} />
                   <Button variant="outline" onClick={verify}>验证</Button>
-                  <Button variant="ghost" onClick={async () => { await api('/auth/resend-verify', { method: 'POST' }); toast('验证码已重发', 'success'); loadMail(); }}>重发</Button>
+                  <Button variant="ghost" onClick={async () => { try { await api('/auth/resend-verify', { method: 'POST' }); toast('验证码已重发', 'success'); loadMail(); } catch (e) { toast(e.message, 'error'); } }}>重发</Button>
                 </div>
               </Card>
             )}
             {/* 修改密码 */}
             <Card className="space-y-3">
               <div className="text-[13.5px] font-medium flex items-center gap-1.5"><KeyRound size={14} />修改密码</div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <input className={inputCls} type="password" placeholder="当前密码" value={pw.old} onChange={e => setPw(p => ({ ...p, old: e.target.value }))} />
                 <input className={inputCls} type="password" placeholder="新密码（≥8 位）" value={pw.next} onChange={e => setPw(p => ({ ...p, next: e.target.value }))} />
               </div>
@@ -118,7 +121,7 @@ export default function Profile() {
                     <span className="font-medium">{k.name}</span>
                     <span className="font-mono text-[11px] text-ink-faint ml-2">{k.key_prefix}…</span>
                     <span className="text-[10.5px] text-ink-faint ml-auto">{k.revoked_at ? '已吊销' : fmtDateFull(k.created_at)}</span>
-                    {!k.revoked_at && <button className="text-ink-faint hover:text-cinnabar" onClick={() => revokeKey(k.id)}><Trash2 size={12} /></button>}
+                    {!k.revoked_at && <button aria-label={`吊销 ${k.name} 密钥`} title="吊销密钥" className="text-ink-faint hover:text-cinnabar" onClick={() => revokeKey(k.id)}><Trash2 size={12} /></button>}
                   </div>
                 ))}
               </div>

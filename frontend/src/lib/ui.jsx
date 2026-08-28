@@ -1,5 +1,5 @@
 // 共享 UI 组件库
-import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useRef, useState } from 'react';
 import { AlertTriangle, Check, File, FileArchive, FileCode, FileImage, FileSpreadsheet, FileText, Globe, Info, Link2, Loader2, X, Youtube } from 'lucide-react';
 
 // ---------- Toast ----------
@@ -14,7 +14,7 @@ export function ToastProvider({ children }) {
   return (
     <ToastCtx.Provider value={push}>
       {children}
-      <div className="fixed top-4 right-4 z-[100] flex flex-col gap-2 max-w-sm">
+      <div className="fixed top-4 right-4 z-[100] flex flex-col gap-2 max-w-sm" role="status" aria-live="polite" aria-atomic="false">
         {toasts.map(t => (
           <div key={t.id} className={`fade-up flex items-start gap-2.5 rounded-lg border px-4 py-3 shadow-lg text-sm backdrop-blur bg-paper-card/95 ${
             t.type === 'error' ? 'border-cinnabar/40 text-cinnabar-deep' : t.type === 'success' ? 'border-jade/40 text-jade' : 'border-line text-ink'}`}>
@@ -31,7 +31,7 @@ export function ToastProvider({ children }) {
 export const useToast = () => useContext(ToastCtx);
 
 // ---------- 基础 ----------
-export function Button({ children, variant = 'primary', size = 'md', icon: Icon, loading, className = '', ...props }) {
+export function Button({ children, variant = 'primary', size = 'md', icon: Icon, loading, className = '', type = 'button', ...props }) {
   const base = 'inline-flex items-center justify-center gap-1.5 font-medium rounded-md transition-all duration-150 disabled:opacity-45 disabled:cursor-not-allowed select-none whitespace-nowrap';
   const sizes = { xs: 'text-xs px-2 py-1', sm: 'text-[13px] px-3 py-1.5', md: 'text-sm px-4 py-2', lg: 'text-[15px] px-6 py-2.5' };
   const variants = {
@@ -43,7 +43,7 @@ export function Button({ children, variant = 'primary', size = 'md', icon: Icon,
     jade: 'bg-jade text-[#f2f7f4] hover:brightness-110',
   };
   return (
-    <button className={`${base} ${sizes[size]} ${variants[variant]} ${className}`} {...props} disabled={props.disabled || loading}>
+    <button type={type} className={`${base} ${sizes[size]} ${variants[variant]} ${className}`} {...props} disabled={props.disabled || loading}>
       {loading ? <Loader2 size={size === 'sm' || size === 'xs' ? 13 : 15} className="spin" /> : Icon ? <Icon size={size === 'sm' || size === 'xs' ? 13 : 15} /> : null}
       {children}
     </button>
@@ -65,20 +65,35 @@ export function Field({ label, hint, children }) {
 export const inputCls = 'w-full rounded-md border border-line bg-white/70 px-3 py-2 text-sm text-ink placeholder:text-ink-faint focus:border-cinnabar/50 transition-colors';
 
 export function Modal({ open, onClose, title, children, width = 'max-w-lg' }) {
+  const dialogRef = useRef(null);
+  const previousFocus = useRef(null);
+  const titleId = useId();
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     if (!open) return;
-    const h = e => e.key === 'Escape' && onClose?.();
+    previousFocus.current = document.activeElement;
+    requestAnimationFrame(() => dialogRef.current?.querySelector('input, textarea, select, button')?.focus());
+    const h = e => {
+      if (e.key === 'Escape') { onCloseRef.current?.(); return; }
+      if (e.key !== 'Tab') return;
+      const focusable = [...dialogRef.current?.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])') || []];
+      if (!focusable.length) return;
+      const first = focusable[0]; const last = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    };
     window.addEventListener('keydown', h);
-    return () => window.removeEventListener('keydown', h);
-  }, [open, onClose]);
+    return () => { window.removeEventListener('keydown', h); previousFocus.current?.focus?.(); };
+  }, [open]);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby={titleId} onClick={onClose}>
       <div className="absolute inset-0 bg-night/45 backdrop-blur-[2px]" />
-      <div className={`fade-up relative w-full ${width} bg-paper-card border border-line rounded-xl shadow-2xl max-h-[86vh] flex flex-col`} onClick={e => e.stopPropagation()}>
+      <div ref={dialogRef} tabIndex={-1} className={`fade-up relative w-full ${width} bg-paper-card border border-line rounded-xl shadow-2xl max-h-[86vh] flex flex-col`} onClick={e => e.stopPropagation()}>
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-line">
-          <h3 className="font-display font-bold text-[15px]">{title}</h3>
-          <button onClick={onClose} className="text-ink-faint hover:text-ink transition-colors"><X size={17} /></button>
+          <h3 id={titleId} className="font-display font-bold text-[15px]">{title}</h3>
+          <button aria-label="关闭" title="关闭" onClick={onClose} className="text-ink-faint hover:text-ink transition-colors"><X size={17} /></button>
         </div>
         <div className="p-5 overflow-y-auto">{children}</div>
       </div>
@@ -100,7 +115,7 @@ export function Badge({ children, tone = 'neutral', className = '' }) {
 export function Progress({ value, tone = 'cinnabar' }) {
   const c = tone === 'jade' ? 'bg-jade' : tone === 'gold' ? 'bg-gold' : 'bg-cinnabar';
   return (
-    <div className="h-1.5 w-full rounded-full bg-paper-deep overflow-hidden">
+    <div role="progressbar" aria-label="处理进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(Math.min(100, Math.max(0, value)))} className="h-1.5 w-full rounded-full bg-paper-deep overflow-hidden">
       <div className={`h-full rounded-full ${c} transition-all duration-500 ${value < 100 && value > 0 ? 'bar-animated' : ''}`} style={{ width: `${Math.min(100, Math.max(0, value))}%` }} />
     </div>
   );
@@ -120,7 +135,7 @@ export function Empty({ icon: Icon = FileText, title, desc, action }) {
 export function Avatar({ name = '', src, size = 32, className = '' }) {
   const palette = ['#b02a1f', '#2f6d5e', '#a97e2f', '#4a5a78', '#7a4a68'];
   const color = palette[[...name].reduce((a, c) => a + c.codePointAt(0), 0) % palette.length];
-  if (src) return <img src={src} alt={name} style={{ width: size, height: size }} className={`rounded-full object-cover border border-line ${className}`} />;
+  if (src) return <img src={src} alt={name} loading="lazy" referrerPolicy="no-referrer" style={{ width: size, height: size }} className={`rounded-full object-cover border border-line ${className}`} />;
   return (
     <div style={{ width: size, height: size, background: color, fontSize: size * 0.42 }}
       className={`rounded-full flex items-center justify-center text-white font-display font-bold shrink-0 ${className}`}>

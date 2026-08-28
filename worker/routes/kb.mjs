@@ -1,6 +1,6 @@
 // 知识库系统（Cloudflare 版）
 import { Hono } from 'hono';
-import { uid, now, bad, missing } from '../util.mjs';
+import { uid, now, missing } from '../util.mjs';
 
 export const app = new Hono();
 
@@ -12,19 +12,22 @@ export async function kbRole(db, userId, kbId) {
 
 async function kbStats(db, kbId) {
   const docs = await db.one(`SELECT COUNT(*) n, COALESCE(SUM(size_bytes),0) bytes, COALESCE(SUM(text_length),0) chars, COALESCE(SUM(chunk_count),0) chunks, COALESCE(SUM(qa_count),0) qa FROM documents WHERE kb_id=?`, kbId);
-  const vectors = await db.one('SELECT COUNT(*) n FROM document_chunks WHERE kb_id=?', kbId);
+  const vectors = await db.one('SELECT COUNT(*) n FROM document_chunks WHERE kb_id=? AND embedding IS NOT NULL', kbId);
   return { documents: docs.n, bytes: docs.bytes, chars: docs.chars, chunks: docs.chunks, vectors: vectors.n, qa: docs.qa };
 }
 
 async function kbJson(db, kb, role) {
-  const members = await db.all(`SELECT m.role, u.id, u.email, p.name, p.avatar FROM knowledge_members m JOIN users u ON u.id=m.user_id LEFT JOIN user_profiles p ON p.user_id=u.id WHERE m.kb_id=?`, kb.id);
-  const tags = await db.all(`SELECT t.id, t.name FROM knowledge_tags kt JOIN tags t ON t.id=kt.tag_id WHERE kt.kb_id=?`, kb.id);
-  return { ...kb, role, stats: await kbStats(db, kb.id), members: members.map(m => ({ id: m.id, email: m.email, name: m.name || m.email.split('@')[0], avatar: m.avatar, role: m.role })), tags };
+  const [members, tags, stats] = await Promise.all([
+    db.all(`SELECT m.role, u.id, u.email, p.name, p.avatar FROM knowledge_members m JOIN users u ON u.id=m.user_id LEFT JOIN user_profiles p ON p.user_id=u.id WHERE m.kb_id=?`, kb.id),
+    db.all(`SELECT t.id, t.name FROM knowledge_tags kt JOIN tags t ON t.id=kt.tag_id WHERE kt.kb_id=?`, kb.id),
+    kbStats(db, kb.id),
+  ]);
+  return { ...kb, role, stats, members: members.map(m => ({ id: m.id, email: m.email, name: m.name || m.email.split('@')[0], avatar: m.avatar, role: m.role })), tags };
 }
 
 async function attachTags(db, kbId, tags) {
   await db.run('DELETE FROM knowledge_tags WHERE kb_id=?', kbId);
-  for (const name of (tags || []).slice(0, 8)) {
+  for (const name of (Array.isArray(tags) ? tags : []).slice(0, 8)) {
     const t = String(name).trim();
     if (!t) continue;
     let tag = await db.one('SELECT id FROM tags WHERE name=?', t);
@@ -36,15 +39,16 @@ async function attachTags(db, kbId, tags) {
 app.get('/', async (c) => {
   const db = c.get('db'); const user = c.get('user');
   const list = await db.all(`SELECT DISTINCT kb.* FROM knowledge_bases kb LEFT JOIN knowledge_members m ON m.kb_id = kb.id AND m.user_id = ? WHERE kb.owner_id = ? OR m.user_id = ? ORDER BY kb.updated_at DESC`, user.id, user.id, user.id);
-  const out = [];
-  for (const kb of list) out.push(await kbJson(db, kb, await kbRole(db, user.id, kb.id)));
+  // 并行获取角色与详情
+  const roles = await Promise.all(list.map(kb => kbRole(db, user.id, kb.id)));
+  const out = await Promise.all(list.map((kb, i) => kbJson(db, kb, roles[i])));
   return c.json({ list: out });
 });
 
 app.post('/', async (c) => {
   const db = c.get('db'); const user = c.get('user');
   const { name, description = '', icon = '📚', color = '#b5342b', tags = [] } = await c.req.json().catch(() => ({}));
-  if (!name?.trim()) return c.json({ error: '知识库名称不能为空' }, 400);
+  if (typeof name !== 'string' || !name.trim()) return c.json({ error: '知识库名称不能为空' }, 400);
   const id = uid('kb');
   await db.insert('knowledge_bases', { id, owner_id: user.id, name: name.trim().slice(0, 40), description: String(description).slice(0, 300), icon: String(icon).slice(0, 8), color: String(color).slice(0, 16), visibility: 'private', qa_count: 0, created_at: now(), updated_at: now() });
   await db.insert('knowledge_members', { kb_id: id, user_id: user.id, role: 'owner', joined_at: now() });
@@ -75,7 +79,7 @@ app.put('/:id', async (c) => {
   const db = await loadKb(c, 'editor');
   const { name, description, icon, color, tags } = await c.req.json().catch(() => ({}));
   const patch = { updated_at: now() };
-  if (name !== undefined) { if (!name.trim()) return c.json({ error: '名称不能为空' }, 400); patch.name = name.trim().slice(0, 40); }
+  if (name !== undefined) { if (typeof name !== 'string' || !name.trim()) return c.json({ error: '名称不能为空' }, 400); patch.name = name.trim().slice(0, 40); }
   if (description !== undefined) patch.description = String(description).slice(0, 300);
   if (icon !== undefined) patch.icon = String(icon).slice(0, 8);
   if (color !== undefined) patch.color = String(color).slice(0, 16);
@@ -86,14 +90,16 @@ app.put('/:id', async (c) => {
 
 app.delete('/:id', async (c) => {
   const db = await loadKb(c, 'owner');
-  // 删除文档对象存储 + Vector
-  const docs = await db.all('SELECT id FROM documents WHERE kb_id=?', c.req.param('id'));
+  const kbId = c.req.param('id');
+  // 删除文档对象存储 + Vector + R2
+  const docs = await db.all('SELECT id, storage_key FROM documents WHERE kb_id=?', kbId);
+  const { deleteDocVectors } = await import('../search.mjs');
   for (const d of docs) {
     const chunkIds = (await db.all('SELECT id FROM document_chunks WHERE document_id=?', d.id)).map(x => x.id);
-    const { deleteDocVectors } = await import('../search.mjs');
     await deleteDocVectors(c.env, db, chunkIds);
+    if (d.storage_key) await c.env.BUCKET.delete(d.storage_key).catch(() => {});
   }
-  await db.run('DELETE FROM knowledge_bases WHERE id=?', c.req.param('id'));
+  await db.run('DELETE FROM knowledge_bases WHERE id=?', kbId);
   return c.json({ ok: true });
 });
 

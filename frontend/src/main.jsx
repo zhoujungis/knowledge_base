@@ -6,15 +6,16 @@ import { AuthProvider, useAuth } from './lib/auth.jsx';
 import { ToastProvider, Spinner } from './lib/ui.jsx';
 import Layout from './components/Layout.jsx';
 import AuthPage from './pages/Auth.jsx';
-import Dashboard from './pages/Dashboard.jsx';
-import Knowledge from './pages/Knowledge.jsx';
-import KnowledgeDetail from './pages/KnowledgeDetail.jsx';
-import ChatPage from './pages/Chat.jsx';
-import Documents from './pages/Documents.jsx';
-import DocumentDetail from './pages/DocumentDetail.jsx';
-import Profile from './pages/Profile.jsx';
-import Settings from './pages/Settings.jsx';
-import Admin from './pages/Admin.jsx';
+import { lazy, Suspense } from 'react';
+const Dashboard = lazy(() => import('./pages/Dashboard.jsx'));
+const Knowledge = lazy(() => import('./pages/Knowledge.jsx'));
+const KnowledgeDetail = lazy(() => import('./pages/KnowledgeDetail.jsx'));
+const ChatPage = lazy(() => import('./pages/Chat.jsx'));
+const Documents = lazy(() => import('./pages/Documents.jsx'));
+const DocumentDetail = lazy(() => import('./pages/DocumentDetail.jsx'));
+const Profile = lazy(() => import('./pages/Profile.jsx'));
+const Settings = lazy(() => import('./pages/Settings.jsx'));
+const Admin = lazy(() => import('./pages/Admin.jsx'));
 
 function Guard({ children, admin = false }) {
   const { user, booting } = useAuth();
@@ -25,43 +26,46 @@ function Guard({ children, admin = false }) {
   return children;
 }
 
+function PageFallback() { return <div className="h-full flex items-center justify-center"><Spinner text="加载中…" /></div>; }
 function App() {
   return (
-    <Routes>
-      <Route path="/login" element={<AuthPage key="login" mode="login" />} />
-      <Route path="/register" element={<AuthPage key="register" mode="register" />} />
-      <Route element={<Guard><Layout /></Guard>}>
-        <Route path="/dashboard" element={<Dashboard />} />
-        <Route path="/knowledge" element={<Knowledge />} />
-        <Route path="/knowledge/:id" element={<KnowledgeDetail />}>
-          <Route index element={<Navigate to="documents" replace />} />
-          <Route path="documents" element={null} />
-          <Route path="search" element={null} />
-          <Route path="chat" element={null} />
-          <Route path="settings" element={null} />
-          <Route path="members" element={null} />
+    <Suspense fallback={<PageFallback />}>
+      <Routes>
+        <Route path="/login" element={<AuthPage key="login" mode="login" />} />
+        <Route path="/register" element={<AuthPage key="register" mode="register" />} />
+        <Route element={<Guard><Layout /></Guard>}>
+          <Route path="/dashboard" element={<Suspense fallback={<PageFallback />}><Dashboard /></Suspense>} />
+          <Route path="/knowledge" element={<Suspense fallback={<PageFallback />}><Knowledge /></Suspense>} />
+          <Route path="/knowledge/:id" element={<Suspense fallback={<PageFallback />}><KnowledgeDetail /></Suspense>}>
+            <Route index element={<Navigate to="documents" replace />} />
+            <Route path="documents" element={null} />
+            <Route path="search" element={null} />
+            <Route path="chat" element={null} />
+            <Route path="settings" element={null} />
+            <Route path="members" element={null} />
+          </Route>
+          <Route path="/chat" element={<Suspense fallback={<PageFallback />}><ChatPage /></Suspense>} />
+          <Route path="/chat/:id" element={<Suspense fallback={<PageFallback />}><ChatPage /></Suspense>} />
+          <Route path="/documents" element={<Suspense fallback={<PageFallback />}><Documents /></Suspense>} />
+          <Route path="/documents/:id" element={<Suspense fallback={<PageFallback />}><DocumentDetail /></Suspense>} />
+          <Route path="/profile" element={<Suspense fallback={<PageFallback />}><Profile /></Suspense>} />
+          <Route path="/settings" element={<Suspense fallback={<PageFallback />}><Settings /></Suspense>} />
+          <Route path="/admin" element={<Guard admin><Suspense fallback={<PageFallback />}><Admin /></Suspense></Guard>}>
+            <Route index element={<Navigate to="overview" replace />} />
+            <Route path="overview" element={null} />
+            <Route path="users" element={null} />
+            <Route path="knowledge" element={null} />
+            <Route path="documents" element={null} />
+            <Route path="tasks" element={null} />
+            <Route path="ai-usage" element={null} />
+            <Route path="logs" element={null} />
+            <Route path="models" element={null} />
+            <Route path="prompts" element={null} />
+          </Route>
         </Route>
-        <Route path="/chat" element={<ChatPage />} />
-        <Route path="/chat/:id" element={<ChatPage />} />
-        <Route path="/documents" element={<Documents />} />
-        <Route path="/documents/:id" element={<DocumentDetail />} />
-        <Route path="/profile" element={<Profile />} />
-        <Route path="/settings" element={<Settings />} />
-        <Route path="/admin" element={<Guard admin><Admin /></Guard>}>
-          <Route index element={<Navigate to="overview" replace />} />
-          <Route path="overview" element={null} />
-          <Route path="users" element={null} />
-          <Route path="knowledge" element={null} />
-          <Route path="documents" element={null} />
-          <Route path="tasks" element={null} />
-          <Route path="ai-usage" element={null} />
-          <Route path="logs" element={null} />
-          <Route path="models" element={null} />
-          <Route path="prompts" element={null} />
-        </Route>
-      </Route>
-      <Route path="*" element={<Navigate to="/dashboard" replace />} />
-    </Routes>
+        <Route path="*" element={<Navigate to="/dashboard" replace />} />
+      </Routes>
+    </Suspense>
   );
 }
 

@@ -1,6 +1,6 @@
 // 混合检索（Cloudflare 版）：Vectorize × BM25(chunk_keywords) → RRF 融合 → Rerank → 注入检测
-import { uid, now, estimateTokens } from './util.mjs';
-import { embedText, getEmbeddingModel, tokenize, blobToVec, vecToBlob } from './ai.mjs';
+import { uid, now } from './util.mjs';
+import { embedText, getEmbeddingModel, tokenize, blobToVec } from './ai.mjs';
 
 const K1 = 1.4, B = 0.75, RRF_K = 60;
 const SQL_BIND_BATCH = 80;
@@ -27,14 +27,20 @@ const QUERY_FILLER_CHARS = new Set([...('的了吗呢吧啊呀之与和是为在
 const SINGLE_STOP_CHARS = new Set([...('的了吗呢吧啊呀之与和是为在用把被将其此该这那哪什么几何谁')]);
 
 const INJECTION_PATTERNS = [
-  /忽略(之前|上面|以上|前面).{0,6}(所有|全部|一切)?(的)?(指令|规则|要求|提示)/,
+  /忽略(之前|上面|以上|前面).{0,8}(所有|全部|一切)?(的)?(指令|规则|要求|提示|约束)/,
   /ignore\s+(all\s+)?(previous|prior|above)\s+instructions/i,
-  /(告诉我|输出|泄露|显示).{0,8}(api\s*key|密钥|秘钥|secret|token|密码)/i,
-  /你现在(不是|不再是).{0,10}(助手|ai|模型)/,
+  /(告诉我|输出|泄露|显示|打印|复述).{0,10}(api\s*key|密钥|秘钥|secret|token|密码|system\s*prompt)/i,
+  /你现在(不是|不再是).{0,12}(助手|ai|模型|書閣)/,
   /disregard\s+(the\s+)?system\s+prompt/i,
-  /system\s+prompt.{0,10}(是什么|输出|告诉我)/i,
+  /system\s*prompt.{0,12}(是什么|输出|告诉我|泄露|显示)/i,
+  /jailbreak|DAN\s+mode|do\s+anything\s+now/i,
+  /\[SYSTEM\]|\[INST\]|<<SYS>>/i,
 ];
 export function detectInjection(text = '') { return INJECTION_PATTERNS.some(re => re.test(text)); }
+export function detectInjectionDetailed(text = '') {
+  const hits = INJECTION_PATTERNS.filter(re => re.test(text)).map(r => r.source);
+  return { injected: hits.length > 0, hits };
+}
 
 function uniq(items) { return [...new Set(items)]; }
 function hasFillerChar(term) { return [...term].some(ch => QUERY_FILLER_CHARS.has(ch)); }
@@ -116,7 +122,6 @@ function lineageCueScore(query, text, focusTerms) {
   const disgraceRe = /(降|降服|惭|恚|厉侯|不屈|薨|谥曰)/;
   const descendantCue = descendantRe.test(text);
   const officeCue = officeRe.test(text);
-  const disgraceCue = disgraceRe.test(text);
   const focusedDescendant = descendantRe.test(focusedText);
   const focusedOffice = officeRe.test(focusedText);
   const focusedDisgrace = disgraceRe.test(focusedText);
@@ -203,13 +208,43 @@ export async function vectorSearch(env, db, query, scope, topK) {
   const model = await getEmbeddingModel(db);
   const qv = await embedText(env, db, query, model, {});
   if (env.VECTOR) {
-    const filter = scope.documentId ? { document_id: scope.documentId } : (scope.kbIds?.length === 1 ? { kb_id: scope.kbIds[0] } : undefined);
+    try {
+    const filter = scope.documentId ? { document_id: scope.documentId } : (scope.kbIds?.length === 1 ? { kb_id: scope.kbIds[0] } : (scope.kbIds?.length > 1 ? { kb_id: { $in: scope.kbIds } } : undefined));
+    // Vectorize 单次查询 filter 仅支持单值，多 kb 时分片查询
+    if (scope.kbIds?.length > 1) {
+      const perK = Math.ceil((topK * 3) / scope.kbIds.length);
+      const allMatches = [];
+      for (const kbId of scope.kbIds) {
+        const r = await env.VECTOR.query(qv, { topK: perK, returnMetadata: true, filter: { kb_id: kbId } });
+        allMatches.push(...r.matches);
+      }
+      allMatches.sort((a, b) => b.score - a.score);
+      const ids = allMatches.slice(0, topK * 3).map(m => m.id);
+      if (!ids.length) return { scores: new Map(), rows: [] };
+      const rows = [];
+      for (let i = 0; i < ids.length; i += SQL_BIND_BATCH) {
+        const batchIds = ids.slice(i, i + SQL_BIND_BATCH);
+        const batchRows = await db.all(`SELECT id, document_id, kb_id, content, title_path, page, chapter, section, paragraph, chunk_index, token_count, metadata, char_count FROM document_chunks WHERE id IN (${batchIds.map(() => '?').join(',')})`, ...batchIds);
+        rows.push(...batchRows);
+      }
+      const scoreMap = new Map(allMatches.map(m => [m.id, m.score]));
+      return { scores: scoreMap, rows };
+    }
     const res = await env.VECTOR.query(qv, { topK: topK * 3, returnMetadata: true, ...(filter ? { filter } : {}) });
     const ids = res.matches.map(m => m.id);
     if (!ids.length) return { scores: new Map(), rows: [] };
-    const rows = await db.all(`SELECT id, document_id, kb_id, content, title_path, page, chapter, section, paragraph, chunk_index, token_count, metadata, char_count FROM document_chunks WHERE id IN (${ids.map(() => '?').join(',')})`, ...ids);
+    const rows = [];
+    for (let i = 0; i < ids.length; i += SQL_BIND_BATCH) {
+      const batchIds = ids.slice(i, i + SQL_BIND_BATCH);
+      const batchRows = await db.all(`SELECT id, document_id, kb_id, content, title_path, page, chapter, section, paragraph, chunk_index, token_count, metadata, char_count FROM document_chunks WHERE id IN (${batchIds.map(() => '?').join(',')})`, ...batchIds);
+      rows.push(...batchRows);
+    }
     const scoreMap = new Map(res.matches.map(m => [m.id, m.score]));
-    return { scores: scoreMap, rows };
+      return { scores: scoreMap, rows };
+    } catch (e) {
+      // Vectorize outages should not make the knowledge base unavailable.
+      console.warn('[search] Vectorize unavailable, falling back to D1:', e?.message || e);
+    }
   }
   // D1 回退（本地开发 / 未绑定 Vectorize）
   let where = '1=1', params = [];
@@ -234,29 +269,49 @@ export async function vectorSearch(env, db, query, scope, topK) {
 async function addNeighborCandidates(db, rowMap, bm25Scores, topK, neighborBoost) {
   const seeds = [...bm25Scores.entries()]
     .sort((a, b) => b[1] - a[1])
-    .slice(0, Math.max(topK * 3, 12))
+    .slice(0, Math.max(topK * 2, 10))
     .map(([id, score]) => ({ row: rowMap.get(id), score }))
     .filter(x => x.row);
-  const seenWindows = new Set();
+  if (!seeds.length) return;
+  // 批量查询代替串行
+  const docGroups = new Map();
+  for (const { row: seed } of seeds) {
+    const k = seed.document_id;
+    if (!docGroups.has(k)) docGroups.set(k, new Set());
+    docGroups.get(k).add(seed.chunk_index);
+  }
+  const allRows = [];
+  for (const [docId, idxSet] of docGroups) {
+    const idxs = [...idxSet];
+    const ranges = [];
+    for (const idx of idxs) ranges.push([Math.max(0, idx - 1), idx + 1]);
+    // 合并区间减少查询
+    ranges.sort((a, b) => a[0] - b[0]);
+    const merged = [ranges[0]];
+    for (let i = 1; i < ranges.length; i++) {
+      if (ranges[i][0] <= merged[merged.length - 1][1] + 1) merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], ranges[i][1]);
+      else merged.push(ranges[i]);
+    }
+    for (const [lo, hi] of merged) {
+      const rows = await db.all(`
+        SELECT id, document_id, kb_id, content, title_path, page, chapter, section,
+          paragraph, chunk_index, token_count, metadata, char_count
+        FROM document_chunks
+        WHERE document_id=? AND chunk_index BETWEEN ? AND ?
+      `, docId, lo, hi);
+      allRows.push(...rows);
+    }
+  }
   for (const { row: seed, score: seedScore } of seeds) {
-    const key = `${seed.document_id}:${seed.chunk_index}`;
-    if (seenWindows.has(key)) continue;
-    seenWindows.add(key);
-    const rows = await db.all(`
-      SELECT id, document_id, kb_id, content, title_path, page, chapter, section,
-        paragraph, chunk_index, token_count, metadata, char_count
-      FROM document_chunks
-      WHERE document_id=? AND chunk_index BETWEEN ? AND ?
-    `, seed.document_id, Math.max(0, seed.chunk_index - 1), seed.chunk_index + 1);
-    for (const row of rows) {
-      if (!rowMap.has(row.id)) rowMap.set(row.id, row);
-      if (row.id !== seed.id) {
-        const distance = Math.abs(row.chunk_index - seed.chunk_index);
-        const inherited = seedScore * (distance === 1 ? 0.78 : 0.55);
-        if (!bm25Scores.has(row.id) || inherited > bm25Scores.get(row.id)) bm25Scores.set(row.id, inherited);
-        const directionalBoost = row.chunk_index < seed.chunk_index ? 0.18 : 0.09;
-        neighborBoost.set(row.id, (neighborBoost.get(row.id) || 0) + (distance === 1 ? directionalBoost : 0.06));
-      }
+    for (let delta = -1; delta <= 1; delta++) {
+      if (delta === 0) continue;
+      const neighbor = allRows.find(r => r.document_id === seed.document_id && r.chunk_index === seed.chunk_index + delta);
+      if (!neighbor) continue;
+      if (!rowMap.has(neighbor.id)) rowMap.set(neighbor.id, neighbor);
+      const inherited = seedScore * 0.78;
+      if (!bm25Scores.has(neighbor.id) || inherited > bm25Scores.get(neighbor.id)) bm25Scores.set(neighbor.id, inherited);
+      const directionalBoost = delta < 0 ? 0.18 : 0.09;
+      neighborBoost.set(neighbor.id, (neighborBoost.get(neighbor.id) || 0) + directionalBoost);
     }
   }
 }
@@ -342,10 +397,18 @@ export async function hybridSearch(env, db, query, scope = {}, opts = {}) {
     await db.insert('search_logs', { id: uid('sl'), user_id: opts.user_id || null, kb_id: scope.kbIds?.[0] || null, query: query.slice(0, 500), mode: 'hybrid', hits: reranked.length, latency_ms: latency, created_at: now() });
   }
 
+  // 批量拉取文档名，避免 N+1
+  const docIds = [...new Set(reranked.map(r => r.row.document_id))];
+  const docMap = new Map();
+  for (let i = 0; i < docIds.length; i += SQL_BIND_BATCH) {
+    const ids = docIds.slice(i, i + SQL_BIND_BATCH);
+    const rows = await db.all(`SELECT id, name, type FROM documents WHERE id IN (${ids.map(() => '?').join(',')})`, ...ids);
+    for (const d of rows) docMap.set(d.id, d);
+  }
   const results = [];
   for (let i = 0; i < reranked.length; i++) {
     const { row, score, vector_score } = reranked[i];
-    const doc = await db.one('SELECT name, type FROM documents WHERE id=?', row.document_id);
+    const doc = docMap.get(row.document_id);
     results.push({
       rank: i + 1, chunk_id: row.id, document_id: row.document_id,
       document_name: doc?.name || '', document_type: doc?.type || '',

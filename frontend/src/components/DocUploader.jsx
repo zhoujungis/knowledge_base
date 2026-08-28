@@ -12,16 +12,23 @@ export function DocUploader({ kbId, onUploaded }) {
   const fileRef = useRef(null);
   const [urlOpen, setUrlOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [fileBusy, setFileBusy] = useState(false);
 
   const upload = async (files) => {
-    for (const f of files) {
-      const fd = new FormData();
-      fd.append('file', f); fd.append('kb_id', kbId);
-      try {
-        const data = await api('/docs/upload', { method: 'POST', form: fd });
-        toast(`已加入处理队列：${data.document.name}`, 'success');
-        onUploaded?.(data.document);
-      } catch (e) { toast(`${f.name}：${e.message}`, 'error'); }
+    setFileBusy(true);
+    try {
+      for (const f of files) {
+        if (f.size > 50 * 1024 * 1024) { toast(`${f.name}：文件超过 50MB 限制`, 'error'); continue; }
+        const fd = new FormData();
+        fd.append('file', f); fd.append('kb_id', kbId);
+        try {
+          const data = await api('/docs/upload', { method: 'POST', form: fd });
+          toast(`已加入处理队列：${data.document.name}`, 'success');
+          onUploaded?.(data.document);
+        } catch (e) { toast(`${f.name}：${e.message}`, 'error'); }
+      }
+    } finally {
+      setFileBusy(false);
     }
   };
 
@@ -29,8 +36,8 @@ export function DocUploader({ kbId, onUploaded }) {
     <>
       <input ref={fileRef} type="file" multiple hidden accept={ACCEPT} onChange={e => { if (e.target.files.length) upload([...e.target.files]); e.target.value = ''; }} />
       <div className="flex gap-2">
-        <Button size="sm" icon={FileUp} onClick={() => fileRef.current?.click()}>上传文件</Button>
-        <Button size="sm" variant="outline" icon={Globe} onClick={() => setUrlOpen(true)}>导入 URL</Button>
+        <Button size="sm" icon={FileUp} onClick={() => fileRef.current?.click()} loading={fileBusy} disabled={fileBusy}>上传文件</Button>
+        <Button size="sm" variant="outline" icon={Globe} onClick={() => setUrlOpen(true)} disabled={fileBusy}>导入 URL</Button>
       </div>
       <Modal open={urlOpen} onClose={() => setUrlOpen(false)} title="从 URL 导入">
         <UrlForm busy={busy} setBusy={setBusy} kbId={kbId} onDone={() => { setUrlOpen(false); onUploaded?.(); }} />
@@ -52,7 +59,7 @@ function UrlForm({ kbId, onDone, busy, setBusy }) {
     if (!url.trim()) return toast('请输入 URL', 'error');
     setBusy(true);
     try {
-      const data = await api('/docs/import-url', { method: 'POST', body: { kb_id: kbId, url: url.trim() } });
+      await api('/docs/import-url', { method: 'POST', body: { kb_id: kbId, url: url.trim() } });
       toast('已加入处理队列', 'success');
       onDone();
     } catch (e) { toast(e.message, 'error'); }
@@ -68,7 +75,7 @@ function UrlForm({ kbId, onDone, busy, setBusy }) {
           </div>
         ))}
       </div>
-      <input className={inputCls} placeholder="https://…" value={url} onChange={e => setUrl(e.target.value)} autoFocus
+      <input className={inputCls} type="url" inputMode="url" placeholder="https://…" value={url} onChange={e => setUrl(e.target.value)} autoFocus
         onKeyDown={e => e.key === 'Enter' && submit()} />
       <div className="flex justify-end gap-2">
         <Button variant="ghost" onClick={onDone}>取消</Button>
@@ -93,7 +100,7 @@ export function DocRow({ doc, onChanged, onDelete, onReprocess, showKb = false }
       } catch { /* ignore */ }
     }, 1000);
     return () => { stop = true; clearInterval(timer); };
-  }, [doc.id, doc.status]); // eslint-disable-line
+  }, [doc.id, doc.status]);
 
   const status = pipe?.doc?.status || doc.status;
   const task = pipe?.task || doc.task;
@@ -116,9 +123,9 @@ export function DocRow({ doc, onChanged, onDelete, onReprocess, showKb = false }
         <StatusArea status={status} task={task} />
         <div className="flex items-center gap-0.5 shrink-0">
           {(status === 'failed') && (
-            <button title="重新处理" className="p-1.5 rounded-md text-ink-faint hover:text-ink hover:bg-paper-deep" onClick={() => onReprocess?.(doc)}><RefreshCw size={13} /></button>
+            <button aria-label="重新处理" title="重新处理" className="p-1.5 rounded-md text-ink-faint hover:text-ink hover:bg-paper-deep" onClick={() => onReprocess?.(doc)}><RefreshCw size={13} /></button>
           )}
-          <button title="删除" className="p-1.5 rounded-md text-ink-faint hover:text-cinnabar hover:bg-cinnabar/10" onClick={() => onDelete?.(doc)}><X size={13} /></button>
+          <button aria-label="删除文档" title="删除" className="p-1.5 rounded-md text-ink-faint hover:text-cinnabar hover:bg-cinnabar/10" onClick={() => onDelete?.(doc)}><X size={13} /></button>
         </div>
       </div>
       {active && task && (
